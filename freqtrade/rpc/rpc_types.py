@@ -1,5 +1,5 @@
 from datetime import datetime
-from typing import Any, List, Literal, Optional, TypedDict, Union
+from typing import Any, Literal, TypedDict
 
 from freqtrade.constants import PairWithTimeframe
 from freqtrade.enums import RPCMessageType
@@ -10,7 +10,6 @@ ProfitLossStr = Literal["profit", "loss"]
 
 class RPCSendMsgBase(TypedDict):
     pass
-    # ty1pe: Literal[RPCMessageType]
 
 
 class RPCStatusMsg(RPCSendMsgBase):
@@ -31,7 +30,7 @@ class RPCProtectionMsg(RPCSendMsgBase):
     type: Literal[RPCMessageType.PROTECTION_TRIGGER, RPCMessageType.PROTECTION_TRIGGER_GLOBAL]
     id: int
     pair: str
-    base_currency: Optional[str]
+    base_currency: str | None
     lock_time: str
     lock_timestamp: int
     lock_end_time: str
@@ -41,30 +40,56 @@ class RPCProtectionMsg(RPCSendMsgBase):
     active: bool
 
 
+class RPCLiquidationWarningMsg(RPCSendMsgBase):
+    """Sent when open position(s) approach freqtrade's liquidation"""
+
+    type: Literal[RPCMessageType.LIQUIDATION_WARNING]
+    exchange: str
+    margin_mode: str
+    # Details of the position closest to its liquidation stop
+    trade_id: int
+    pair: str
+    base_currency: str
+    quote_currency: str
+    direction: str
+    leverage: float | None
+    current_rate: float
+    liquidation_price: float
+    # Distance to the liquidation stop, as a share of the price move that would use up the
+    # position's margin (10% at 10x leverage). About 1.0 when freshly opened, 0.0 at the stop.
+    remaining_ratio: float
+    # Configured `liquidation_warn_ratio` that triggered this message
+    warn_ratio: float
+    # Positions within warn_ratio, and open trades in total
+    positions_at_risk: int
+    open_positions: int
+
+
 class RPCWhitelistMsg(RPCSendMsgBase):
     type: Literal[RPCMessageType.WHITELIST]
-    data: List[str]
+    data: list[str]
 
 
 class __RPCEntryExitMsgBase(RPCSendMsgBase):
     trade_id: int
-    buy_tag: Optional[str]
-    enter_tag: Optional[str]
+    buy_tag: str | None
+    enter_tag: str | None
     exchange: str
     pair: str
     base_currency: str
     quote_currency: str
-    leverage: Optional[float]
+    leverage: float | None
     direction: str
-    limit: float
+    limit: float  # Deprecated, use order_rate instead
+    order_rate: float
     open_rate: float
     order_type: str
     stake_amount: float
     stake_currency: str
-    fiat_currency: Optional[str]
+    fiat_currency: str | None
     amount: float
     open_date: datetime
-    current_rate: Optional[float]
+    current_rate: float | None
     sub_trade: bool
 
 
@@ -84,11 +109,10 @@ class RPCExitMsg(__RPCEntryExitMsgBase):
     close_rate: float
     profit_amount: float
     profit_ratio: float
-    exit_reason: Optional[str]
+    exit_reason: str | None
     close_date: datetime
-    # current_rate: Optional[float]
-    order_rate: Optional[float]
-    final_profit_ratio: Optional[float]
+    # current_rate: float | None
+    final_profit_ratio: float | None
     is_final_exit: bool
 
 
@@ -98,7 +122,7 @@ class RPCExitCancelMsg(__RPCEntryExitMsgBase):
     gain: ProfitLossStr
     profit_amount: float
     profit_ratio: float
-    exit_reason: Optional[str]
+    exit_reason: str | None
     close_date: datetime
 
 
@@ -122,18 +146,19 @@ class RPCNewCandleMsg(RPCSendMsgBase):
     data: PairWithTimeframe
 
 
-RPCOrderMsg = Union[RPCEntryMsg, RPCExitMsg, RPCExitCancelMsg, RPCCancelMsg]
+RPCOrderMsg = RPCEntryMsg | RPCExitMsg | RPCExitCancelMsg | RPCCancelMsg
 
 
-RPCSendMsg = Union[
-    RPCStatusMsg,
-    RPCStrategyMsg,
-    RPCProtectionMsg,
-    RPCWhitelistMsg,
-    RPCEntryMsg,
-    RPCCancelMsg,
-    RPCExitMsg,
-    RPCExitCancelMsg,
-    RPCAnalyzedDFMsg,
-    RPCNewCandleMsg,
-]
+RPCSendMsg = (
+    RPCStatusMsg
+    | RPCStrategyMsg
+    | RPCProtectionMsg
+    | RPCLiquidationWarningMsg
+    | RPCWhitelistMsg
+    | RPCEntryMsg
+    | RPCCancelMsg
+    | RPCExitMsg
+    | RPCExitCancelMsg
+    | RPCAnalyzedDFMsg
+    | RPCNewCandleMsg
+)

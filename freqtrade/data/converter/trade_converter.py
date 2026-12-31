@@ -1,10 +1,7 @@
-"""
-Functions to convert data from one format to another
-"""
+"""Functions to convert data from one format to another"""
 
 import logging
 from pathlib import Path
-from typing import Dict, List
 
 import pandas as pd
 from pandas import DataFrame, to_datetime
@@ -34,7 +31,7 @@ def trades_df_remove_duplicates(trades: pd.DataFrame) -> pd.DataFrame:
     return trades.drop_duplicates(subset=["timestamp", "id"])
 
 
-def trades_dict_to_list(trades: List[Dict]) -> TradeList:
+def trades_dict_to_list(trades: list[dict]) -> TradeList:
     """
     Convert fetch_trades result into a List (to be more memory efficient).
     :param trades: List of trades, as returned by ccxt.fetch_trades.
@@ -44,11 +41,9 @@ def trades_dict_to_list(trades: List[Dict]) -> TradeList:
 
 
 def trades_convert_types(trades: DataFrame) -> DataFrame:
-    """
-    Convert Trades dtypes and add 'date' column
-    """
+    """Convert Trades dtypes and add 'date' column"""
     trades = trades.astype(TRADES_DTYPES)
-    trades["date"] = to_datetime(trades["timestamp"], unit="ms", utc=True)
+    trades["date"] = to_datetime(trades["timestamp"], unit="ms", utc=True).dt.as_unit("ms")
     return trades
 
 
@@ -82,8 +77,9 @@ def trades_to_ohlcv(trades: DataFrame, timeframe: str) -> DataFrame:
         raise ValueError("Trade-list empty.")
     df = trades.set_index("date", drop=True)
     resample_interval = timeframe_to_resample_freq(timeframe)
-    df_new = df["price"].resample(resample_interval).ohlc()
-    df_new["volume"] = df["amount"].resample(resample_interval).sum()
+    # Label candles by their open date - weekly frequencies default to right-labeled bins.
+    df_new = df["price"].resample(resample_interval, label="left", closed="left").ohlc()
+    df_new["volume"] = df["amount"].resample(resample_interval, label="left", closed="left").sum()
     df_new["date"] = df_new.index
     # Drop 0 volume rows
     df_new = df_new.dropna()
@@ -91,8 +87,8 @@ def trades_to_ohlcv(trades: DataFrame, timeframe: str) -> DataFrame:
 
 
 def convert_trades_to_ohlcv(
-    pairs: List[str],
-    timeframes: List[str],
+    pairs: list[str],
+    timeframes: list[str],
     datadir: Path,
     timerange: TimeRange,
     erase: bool,
@@ -100,9 +96,7 @@ def convert_trades_to_ohlcv(
     data_format_trades: str,
     candle_type: CandleType,
 ) -> None:
-    """
-    Convert stored trades data to ohlcv data
-    """
+    """Convert stored trades data to ohlcv data"""
     from freqtrade.data.history import get_datahandler
 
     data_handler_trades = get_datahandler(datadir, data_format=data_format_trades)
@@ -116,9 +110,8 @@ def convert_trades_to_ohlcv(
     for pair in pairs:
         trades = data_handler_trades.trades_load(pair, trading_mode)
         for timeframe in timeframes:
-            if erase:
-                if data_handler_ohlcv.ohlcv_purge(pair, timeframe, candle_type=candle_type):
-                    logger.info(f"Deleting existing data for pair {pair}, interval {timeframe}.")
+            if erase and data_handler_ohlcv.ohlcv_purge(pair, timeframe, candle_type=candle_type):
+                logger.info(f"Deleting existing data for pair {pair}, interval {timeframe}.")
             try:
                 ohlcv = trades_to_ohlcv(trades, timeframe)
                 # Store ohlcv

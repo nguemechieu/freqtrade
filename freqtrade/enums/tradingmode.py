@@ -1,7 +1,7 @@
-from enum import Enum
+from enum import StrEnum
 
 
-class TradingMode(str, Enum):
+class TradingMode(StrEnum):
     """
     Enum to distinguish between
     spot, margin, futures or any other trading method

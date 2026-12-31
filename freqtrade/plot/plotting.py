@@ -1,7 +1,7 @@
 import logging
-from datetime import datetime, timezone
+import sys
+from datetime import UTC, datetime
 from pathlib import Path
-from typing import Dict, List, Optional
 
 import pandas as pd
 
@@ -29,6 +29,7 @@ from freqtrade.plugins.pairlist.pairlist_helpers import expand_pairlist
 from freqtrade.resolvers import ExchangeResolver, StrategyResolver
 from freqtrade.strategy import IStrategy
 from freqtrade.strategy.strategy_wrapper import strategy_safe_wrapper
+from freqtrade.util import format_pct, get_dry_run_wallet
 
 
 logger = logging.getLogger(__name__)
@@ -40,10 +41,10 @@ try:
     from plotly.subplots import make_subplots
 except ImportError:
     logger.exception("Module plotly not found \n Please install using `pip3 install plotly`")
-    exit(1)
+    sys.exit(1)
 
 
-def init_plotscript(config, markets: List, startup_candles: int = 0):
+def init_plotscript(config, markets: list, startup_candles: int = 0):
     """
     Initialize objects needed for plotting
     :return: Dict with candle (OHLCV) data, trades and pairs
@@ -75,13 +76,14 @@ def init_plotscript(config, markets: List, startup_candles: int = 0):
         )
 
     no_trades = False
-    filename = config.get("exportfilename")
+    filename = config.get("exportfilename") or config.get("exportdirectory")
     if config.get("no_trades", False):
         no_trades = True
-    elif config["trade_source"] == "file":
-        if not filename.is_dir() and not filename.is_file():
-            logger.warning("Backtest file is missing skipping trades.")
-            no_trades = True
+    elif config["trade_source"] == "file" and (
+        not filename or (not filename.is_dir() and not filename.is_file())
+    ):
+        logger.warning("Backtest file is missing skipping trades.")
+        no_trades = True
     try:
         trades = load_trades(
             config["trade_source"],
@@ -103,7 +105,7 @@ def init_plotscript(config, markets: List, startup_candles: int = 0):
     }
 
 
-def add_indicators(fig, row, indicators: Dict[str, Dict], data: pd.DataFrame) -> make_subplots:
+def add_indicators(fig, row, indicators: dict[str, dict], data: pd.DataFrame) -> make_subplots:
     """
     Generate all the indicators selected by the user for a specific row, based on the configuration
     :param fig: Plot figure to append to
@@ -145,7 +147,7 @@ def add_indicators(fig, row, indicators: Dict[str, Dict], data: pd.DataFrame) ->
             fig.add_trace(trace, row, 1)
         else:
             logger.info(
-                'Indicator "%s" ignored. Reason: This indicator is not found ' "in your strategy.",
+                'Indicator "%s" ignored. Reason: This indicator is not found in your strategy.',
                 indicator,
             )
 
@@ -175,9 +177,7 @@ def add_profit(fig, row, data: pd.DataFrame, column: str, name: str) -> make_sub
 def add_max_drawdown(
     fig, row, trades: pd.DataFrame, df_comb: pd.DataFrame, timeframe: str, starting_balance: float
 ) -> make_subplots:
-    """
-    Add scatter points indicating max drawdown
-    """
+    """Add scatter points indicating max drawdown"""
     try:
         drawdown = calculate_max_drawdown(trades, starting_balance=starting_balance)
 
@@ -190,7 +190,7 @@ def add_max_drawdown(
             mode="markers",
             name=f"Max drawdown {drawdown.relative_account_drawdown:.2%}",
             text=f"Max drawdown {drawdown.relative_account_drawdown:.2%}",
-            marker=dict(symbol="square-open", size=9, line=dict(width=2), color="green"),
+            marker={"symbol": "square-open", "size": 9, "line": {"width": 2}, "color": "green"},
         )
         fig.add_trace(drawdown, row, 1)
     except ValueError:
@@ -199,9 +199,7 @@ def add_max_drawdown(
 
 
 def add_underwater(fig, row, trades: pd.DataFrame, starting_balance: float) -> make_subplots:
-    """
-    Add underwater plots
-    """
+    """Add underwater plots"""
     try:
         underwater = calculate_underwater(
             trades, value_col="profit_abs", starting_balance=starting_balance
@@ -233,9 +231,7 @@ def add_underwater(fig, row, trades: pd.DataFrame, starting_balance: float) -> m
 
 
 def add_parallelism(fig, row, trades: pd.DataFrame, timeframe: str) -> make_subplots:
-    """
-    Add Chart showing trade parallelism
-    """
+    """Add Chart showing trade parallelism"""
     try:
         result = analyze_trade_parallelism(trades, timeframe)
 
@@ -254,17 +250,17 @@ def add_parallelism(fig, row, trades: pd.DataFrame, timeframe: str) -> make_subp
 
 
 def plot_trades(fig, trades: pd.DataFrame) -> make_subplots:
-    """
-    Add trades to "fig"
-    """
+    """Add trades to fig"""
     # Trades can be empty
     if trades is not None and len(trades) > 0:
         # Create description for exit summarizing the trade
         trades["desc"] = trades.apply(
-            lambda row: f"{row['profit_ratio']:.2%}, "
-            + (f"{row['enter_tag']}, " if row["enter_tag"] is not None else "")
-            + f"{row['exit_reason']}, "
-            + f"{row['trade_duration']} min",
+            lambda row: (
+                f"{format_pct(row['profit_ratio'])}, "
+                + (f"{row['enter_tag']}, " if pd.notna(row["enter_tag"]) else "")
+                + f"{row['exit_reason']}, "
+                + f"{row['trade_duration']} min"
+            ),
             axis=1,
         )
         trade_entries = go.Scatter(
@@ -273,7 +269,7 @@ def plot_trades(fig, trades: pd.DataFrame) -> make_subplots:
             mode="markers",
             name="Trade entry",
             text=trades["desc"],
-            marker=dict(symbol="circle-open", size=11, line=dict(width=2), color="cyan"),
+            marker={"symbol": "circle-open", "size": 11, "line": {"width": 2}, "color": "cyan"},
         )
 
         trade_exits = go.Scatter(
@@ -282,7 +278,7 @@ def plot_trades(fig, trades: pd.DataFrame) -> make_subplots:
             text=trades.loc[trades["profit_ratio"] > 0, "desc"],
             mode="markers",
             name="Exit - Profit",
-            marker=dict(symbol="square-open", size=11, line=dict(width=2), color="green"),
+            marker={"symbol": "square-open", "size": 11, "line": {"width": 2}, "color": "green"},
         )
         trade_exits_loss = go.Scatter(
             x=trades.loc[trades["profit_ratio"] <= 0, "close_date"],
@@ -290,7 +286,7 @@ def plot_trades(fig, trades: pd.DataFrame) -> make_subplots:
             text=trades.loc[trades["profit_ratio"] <= 0, "desc"],
             mode="markers",
             name="Exit - Loss",
-            marker=dict(symbol="square-open", size=11, line=dict(width=2), color="red"),
+            marker={"symbol": "square-open", "size": 11, "line": {"width": 2}, "color": "red"},
         )
         fig.add_trace(trade_entries, 1, 1)
         fig.add_trace(trade_exits, 1, 1)
@@ -301,8 +297,8 @@ def plot_trades(fig, trades: pd.DataFrame) -> make_subplots:
 
 
 def create_plotconfig(
-    indicators1: List[str], indicators2: List[str], plot_config: Dict[str, Dict]
-) -> Dict[str, Dict]:
+    indicators1: list[str], indicators2: list[str], plot_config: dict[str, dict]
+) -> dict[str, dict]:
     """
     Combines indicators 1 and indicators 2 into plot_config if necessary
     :param indicators1: List containing Main plot indicators
@@ -354,7 +350,7 @@ def plot_area(
     :param indicator_b: indicator name as populated in strategy
     :param label: label for the filled area
     :param fill_color: color to be used for the filled area
-    :return: fig with added  filled_traces plot
+    :return: fig with added filled_traces plot
     """
     if indicator_a in data and indicator_b in data:
         # make lines invisible to get the area plotted, only.
@@ -381,7 +377,7 @@ def add_areas(fig, row: int, data: pd.DataFrame, indicators) -> make_subplots:
     :param data: candlestick DataFrame
     :param indicators: dict with indicators. ie.: plot_config['main_plot'] or
                             plot_config['subplots'][subplot_label]
-    :return: fig with added  filled_traces plot
+    :return: fig with added filled_traces plot
     """
     for indicator, ind_conf in indicators.items():
         if "fill_to" in ind_conf:
@@ -394,19 +390,18 @@ def add_areas(fig, row: int, data: pd.DataFrame, indicators) -> make_subplots:
                 )
             elif indicator not in data:
                 logger.info(
-                    'Indicator "%s" ignored. Reason: This indicator is not '
-                    "found in your strategy.",
+                    'Indicator "%s" ignored. Reason: This indicator is not found in your strategy.',
                     indicator,
                 )
             elif indicator_b not in data:
                 logger.info(
-                    'fill_to: "%s" ignored. Reason: This indicator is not ' "in your strategy.",
+                    'fill_to: "%s" ignored. Reason: This indicator is not in your strategy.',
                     indicator_b,
                 )
     return fig
 
 
-def create_scatter(data, column_name, color, direction) -> Optional[go.Scatter]:
+def create_scatter(data, column_name, color, direction) -> go.Scatter | None:
     if column_name in data.columns:
         df_short = data[data[column_name] == 1]
         if len(df_short) > 0:
@@ -415,12 +410,12 @@ def create_scatter(data, column_name, color, direction) -> Optional[go.Scatter]:
                 y=df_short.close,
                 mode="markers",
                 name=column_name,
-                marker=dict(
-                    symbol=f"triangle-{direction}-dot",
-                    size=9,
-                    line=dict(width=1),
-                    color=color,
-                ),
+                marker={
+                    "symbol": f"triangle-{direction}-dot",
+                    "size": 9,
+                    "line": {"width": 1},
+                    "color": color,
+                },
             )
             return shorts
         else:
@@ -432,11 +427,11 @@ def create_scatter(data, column_name, color, direction) -> Optional[go.Scatter]:
 def generate_candlestick_graph(
     pair: str,
     data: pd.DataFrame,
-    trades: Optional[pd.DataFrame] = None,
+    trades: pd.DataFrame | None = None,
     *,
-    indicators1: Optional[List[str]] = None,
-    indicators2: Optional[List[str]] = None,
-    plot_config: Optional[Dict[str, Dict]] = None,
+    indicators1: list[str] | None = None,
+    indicators2: list[str] | None = None,
+    plot_config: dict[str, dict] | None = None,
 ) -> go.Figure:
     """
     Generate the graph from the data generated by Backtesting or from DB
@@ -461,7 +456,7 @@ def generate_candlestick_graph(
         rows=rows,
         cols=1,
         shared_xaxes=True,
-        row_width=row_widths + [1, 4],
+        row_width=[*row_widths, 1, 4],
         vertical_spacing=0.0001,
     )
     fig["layout"].update(title=pair)
@@ -521,7 +516,7 @@ def generate_candlestick_graph(
 
 def generate_profit_graph(
     pairs: str,
-    data: Dict[str, pd.DataFrame],
+    data: dict[str, pd.DataFrame],
     trades: pd.DataFrame,
     timeframe: str,
     stake_currency: str,
@@ -596,9 +591,7 @@ def generate_profit_graph(
 
 
 def generate_plot_filename(pair: str, timeframe: str) -> str:
-    """
-    Generate filenames per pair/timeframe to be used for storing plots
-    """
+    """Generate filenames per pair/timeframe to be used for storing plots"""
     pair_s = pair_to_filename(pair)
     file_name = "freqtrade-plot-" + pair_s + "-" + timeframe + ".html"
 
@@ -639,7 +632,7 @@ def load_and_plot_trades(config: Config):
     exchange = ExchangeResolver.load_exchange(config)
     IStrategy.dp = DataProvider(config, exchange)
     strategy.ft_bot_start()
-    strategy_safe_wrapper(strategy.bot_loop_start)(current_time=datetime.now(timezone.utc))
+    strategy_safe_wrapper(strategy.bot_loop_start)(current_time=datetime.now(UTC))
     plot_elements = init_plotscript(config, list(exchange.markets), strategy.startup_candle_count)
     timerange = plot_elements["timerange"]
     trades = plot_elements["trades"]
@@ -707,7 +700,7 @@ def plot_profit(config: Config) -> None:
         trades,
         config["timeframe"],
         config.get("stake_currency", ""),
-        config.get("available_capital", config["dry_run_wallet"]),
+        config.get("available_capital", get_dry_run_wallet(config)),
     )
     store_plot_file(
         fig,

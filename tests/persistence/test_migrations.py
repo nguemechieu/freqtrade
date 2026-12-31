@@ -72,9 +72,7 @@ def test_init_dryrun_db(default_conf, tmpdir):
 
 
 def test_migrate(mocker, default_conf, fee, caplog):
-    """
-    Test Database migration (starting with new pairformat)
-    """
+    """Test Database migration (starting with new pairformat)"""
     caplog.set_level(logging.DEBUG)
     amount = 103.223
     # Always create all columns apart from the last!
@@ -311,9 +309,7 @@ def test_migrate(mocker, default_conf, fee, caplog):
 
 
 def test_migrate_too_old(mocker, default_conf, fee, caplog):
-    """
-    Test Database migration (starting with new pairformat)
-    """
+    """Test Database migration (starting with new pairformat)"""
     caplog.set_level(logging.DEBUG)
     amount = 103.223
     create_table_old = """CREATE TABLE IF NOT EXISTS "trades" (
@@ -360,25 +356,66 @@ def test_migrate_get_last_sequence_ids():
     engine = MagicMock()
     engine.begin = MagicMock()
     engine.name = "postgresql"
-    get_last_sequence_ids(engine, "trades_bak", "orders_bak")
+    get_last_sequence_ids(engine, "trades_id_seq", "trades_bak")
 
     assert engine.begin.call_count == 2
     engine.reset_mock()
     engine.begin.reset_mock()
 
     engine.name = "somethingelse"
-    get_last_sequence_ids(engine, "trades_bak", "orders_bak")
+    get_last_sequence_ids(engine, "trades_id_seq", "trades_bak")
 
     assert engine.begin.call_count == 0
 
 
 def test_migrate_set_sequence_ids():
     engine = MagicMock()
-    engine.begin = MagicMock()
+    # make engine.begin() usable as a context manager that returns `conn`
+    conn = MagicMock()
+    engine.begin = MagicMock(
+        return_value=MagicMock(
+            __enter__=MagicMock(return_value=conn),
+        )
+    )
     engine.name = "postgresql"
-    set_sequence_ids(engine, 22, 55, 5)
 
+    set_sequence_ids(
+        engine,
+        order_id=22,
+        trade_id=55,
+        pairlock_id=5,
+        kv_id=3,
+        custom_data_id=10,
+        wallet_history_id=15,
+    )
+
+    # begin called once and connection.execute invoked for each provided sequence id
     assert engine.begin.call_count == 1
+    assert conn.execute.call_count == 6
+    assert (
+        conn.execute.call_args_list[0][0][0].text == "ALTER SEQUENCE orders_id_seq RESTART WITH 22"
+    )
+    assert (
+        conn.execute.call_args_list[1][0][0].text == "ALTER SEQUENCE trades_id_seq RESTART WITH 55"
+    )
+    assert (
+        conn.execute.call_args_list[2][0][0].text
+        == "ALTER SEQUENCE pairlocks_id_seq RESTART WITH 5"
+    )
+    assert (
+        conn.execute.call_args_list[3][0][0].text
+        == 'ALTER SEQUENCE "KeyValueStore_id_seq" RESTART WITH 3'
+    )
+    assert (
+        conn.execute.call_args_list[4][0][0].text
+        == "ALTER SEQUENCE trade_custom_data_id_seq RESTART WITH 10"
+    )
+
+    assert (
+        conn.execute.call_args_list[5][0][0].text
+        == "ALTER SEQUENCE wallet_history_id_seq RESTART WITH 15"
+    )
+
     engine.reset_mock()
     engine.begin.reset_mock()
 
@@ -389,9 +426,7 @@ def test_migrate_set_sequence_ids():
 
 
 def test_migrate_pairlocks(mocker, default_conf, fee, caplog):
-    """
-    Test Database migration (starting with new pairformat)
-    """
+    """Test Database migration (starting with new pairformat)"""
     caplog.set_level(logging.DEBUG)
     # Always create all columns apart from the last!
     create_table_old = """CREATE TABLE pairlocks (
@@ -441,7 +476,8 @@ def test_migrate_pairlocks(mocker, default_conf, fee, caplog):
     "dialect",
     [
         "sqlite",
-        "postgresql",
+        "postgresql",  # test for psycopg2 compat
+        "postgresql.psycopg",  # test for psycopg3 compat
         "mysql",
         "oracle",
         "mssql",

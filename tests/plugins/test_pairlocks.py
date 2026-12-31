@@ -1,4 +1,4 @@
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 
 import pytest
 
@@ -37,6 +37,7 @@ def test_PairLocks(use_db):
     assert not PairLocks.is_pair_locked(pair)
     assert not PairLocks.is_pair_locked(pair, side="long")
     assert PairLocks.is_pair_locked(pair, side="short")
+    assert len(PairLocks.get_pair_locks(pair)) == 1
 
     # XRP/BTC should not be locked now
     pair = "XRP/BTC"
@@ -47,9 +48,11 @@ def test_PairLocks(use_db):
     PairLocks.lock_pair(pair, dt_now() + timedelta(minutes=4))
     assert PairLocks.is_pair_locked(pair)
 
-    # Get both locks from above
+    # Get all locks from above
     locks = PairLocks.get_pair_locks(None)
-    assert len(locks) == 2
+    assert len(locks) == 4
+
+    assert len(PairLocks.get_pair_locks(None, side="*")) == 2
 
     # Unlock original pair
     pair = "ETH/BTC"
@@ -59,7 +62,7 @@ def test_PairLocks(use_db):
 
     pair = "BTC/USDT"
     # Lock until 14:30
-    lock_time = datetime(2020, 5, 1, 14, 30, 0, tzinfo=timezone.utc)
+    lock_time = datetime(2020, 5, 1, 14, 30, 0, tzinfo=UTC)
     PairLocks.lock_pair(pair, lock_time)
 
     assert not PairLocks.is_pair_locked(pair)
@@ -118,15 +121,15 @@ def test_PairLocks_getlongestlock(use_db):
     assert PairLocks.is_pair_locked(pair)
     lock = PairLocks.get_pair_longest_lock(pair)
 
-    assert lock.lock_end_time.replace(tzinfo=timezone.utc) > dt_now() + timedelta(minutes=3)
-    assert lock.lock_end_time.replace(tzinfo=timezone.utc) < dt_now() + timedelta(minutes=14)
+    assert lock.lock_end_time.replace(tzinfo=UTC) > dt_now() + timedelta(minutes=3)
+    assert lock.lock_end_time.replace(tzinfo=UTC) < dt_now() + timedelta(minutes=14)
 
     PairLocks.lock_pair(pair, dt_now() + timedelta(minutes=15))
     assert PairLocks.is_pair_locked(pair)
 
     lock = PairLocks.get_pair_longest_lock(pair)
     # Must be longer than above
-    assert lock.lock_end_time.replace(tzinfo=timezone.utc) > dt_now() + timedelta(minutes=14)
+    assert lock.lock_end_time.replace(tzinfo=UTC) > dt_now() + timedelta(minutes=14)
 
     PairLocks.reset_locks()
     PairLocks.use_db = True
@@ -152,6 +155,39 @@ def test_PairLocks_reason(use_db):
     PairLocks.unlock_reason("TestLock1")
     assert not PairLocks.is_pair_locked("XRP/USDT")
     assert PairLocks.is_pair_locked("ETH/USDT")
+
+    PairLocks.reset_locks()
+    PairLocks.use_db = True
+
+
+@pytest.mark.parametrize("use_db", (False, True))
+@pytest.mark.usefixtures("init_persistence")
+def test_PairLocks_no_duplicates(use_db, time_machine):
+    PairLocks.timeframe = "5m"
+    PairLocks.use_db = use_db
+    PairLocks.reset_locks()
+    # No lock should be present
+    assert len(PairLocks.get_all_locks()) == 0
+    time_machine.move_to("2026-01-05 20:00:05 +00:00", tick=False)
+
+    assert PairLocks.use_db == use_db
+    PairLocks.lock_pair("XRP/USDT", dt_now() + timedelta(minutes=4), "TestLock1")
+    assert len(PairLocks.get_all_locks()) == 1
+
+    PairLocks.lock_pair("XRP/USDT", dt_now() + timedelta(minutes=4), "TestLock1")
+    assert len(PairLocks.get_all_locks()) == 1
+
+    # Different Reason - should create a new lock
+    PairLocks.lock_pair("XRP/USDT", dt_now() + timedelta(minutes=4), "TestLock2")
+    assert len(PairLocks.get_all_locks()) == 2
+
+    # Different end-time - should create a new lock
+    PairLocks.lock_pair("XRP/USDT", dt_now() + timedelta(minutes=5), "TestLock1")
+    assert len(PairLocks.get_all_locks()) == 3
+
+    # Different side - should create a new lock
+    PairLocks.lock_pair("XRP/USDT", dt_now() + timedelta(minutes=4), "TestLock1", side="long")
+    assert len(PairLocks.get_all_locks()) == 4
 
     PairLocks.reset_locks()
     PairLocks.use_db = True

@@ -7,23 +7,28 @@ It's subclasses handle and storing data from disk.
 import logging
 import re
 from abc import ABC, abstractmethod
-from copy import deepcopy
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
-from typing import List, Optional, Tuple, Type
 
-from pandas import DataFrame
+from pandas import DataFrame, to_datetime
 
 from freqtrade import misc
+from freqtrade.candle_columns import (
+    FUNDING_RATE_LEGACY_RENAME,
+    OHLCV_COLUMNS,
+    get_candle_columns,
+)
 from freqtrade.configuration import TimeRange
 from freqtrade.constants import DEFAULT_TRADES_COLUMNS, ListPairsWithTimeframes
 from freqtrade.data.converter import (
+    add_candle_aliases,
     clean_ohlcv_dataframe,
     trades_convert_types,
     trades_df_remove_duplicates,
     trim_dataframe,
 )
 from freqtrade.enums import CandleType, TradingMode
+from freqtrade.exceptions import OperationalException
 from freqtrade.exchange import timeframe_to_seconds
 
 
@@ -31,16 +36,15 @@ logger = logging.getLogger(__name__)
 
 
 class IDataHandler(ABC):
-    _OHLCV_REGEX = r"^([a-zA-Z_\d-]+)\-(\d+[a-zA-Z]{1,2})\-?([a-zA-Z_]*)?(?=\.)"
+    _OHLCV_REGEX = re.compile(r"^([\w-]+)\-(\d+[a-zA-Z]{1,2})\-?([a-zA-Z_]*)?(?=\.)")
+    _TRADES_REGEX = re.compile(r"^([\w-]+)\-(trades)?(?=\.)")
 
     def __init__(self, datadir: Path) -> None:
         self._datadir = datadir
 
     @classmethod
     def _get_file_extension(cls) -> str:
-        """
-        Get file extension for this particular datahandler
-        """
+        """Get file extension for this particular datahandler"""
         raise NotImplementedError()
 
     @classmethod
@@ -56,8 +60,7 @@ class IDataHandler(ABC):
         if trading_mode == TradingMode.FUTURES:
             datadir = datadir.joinpath("futures")
         _tmp = [
-            re.search(cls._OHLCV_REGEX, p.name)
-            for p in datadir.glob(f"*.{cls._get_file_extension()}")
+            cls._OHLCV_REGEX.search(p.name) for p in datadir.glob(f"*.{cls._get_file_extension()}")
         ]
         return [
             (
@@ -69,28 +72,6 @@ class IDataHandler(ABC):
             if match and len(match.groups()) > 1
         ]
 
-    @classmethod
-    def ohlcv_get_pairs(cls, datadir: Path, timeframe: str, candle_type: CandleType) -> List[str]:
-        """
-        Returns a list of all pairs with ohlcv data available in this datadir
-        for the specified timeframe
-        :param datadir: Directory to search for ohlcv files
-        :param timeframe: Timeframe to search pairs for
-        :param candle_type: Any of the enum CandleType (must match trading mode!)
-        :return: List of Pairs
-        """
-        candle = ""
-        if candle_type != CandleType.SPOT:
-            datadir = datadir.joinpath("futures")
-            candle = f"-{candle_type}"
-        ext = cls._get_file_extension()
-        _tmp = [
-            re.search(r"^(\S+)(?=\-" + timeframe + candle + f".{ext})", p.name)
-            for p in datadir.glob(f"*{timeframe}{candle}.{ext}")
-        ]
-        # Check if regex found something and only return these results
-        return [cls.rebuild_pair_from_filename(match[0]) for match in _tmp if match]
-
     @abstractmethod
     def ohlcv_store(
         self, pair: str, timeframe: str, data: DataFrame, candle_type: CandleType
@@ -100,32 +81,32 @@ class IDataHandler(ABC):
         :param pair: Pair - used to generate filename
         :param timeframe: Timeframe - used to generate filename
         :param data: Dataframe containing OHLCV data
-        :param candle_type: Any of the enum CandleType (must match trading mode!)
+        :param candle_type: Candle type to use (spot, futures, funding_rate, ...)
         :return: None
         """
 
     def ohlcv_data_min_max(
         self, pair: str, timeframe: str, candle_type: CandleType
-    ) -> Tuple[datetime, datetime, int]:
+    ) -> tuple[datetime, datetime, int]:
         """
         Returns the min and max timestamp for the given pair and timeframe.
         :param pair: Pair to get min/max for
         :param timeframe: Timeframe to get min/max for
-        :param candle_type: Any of the enum CandleType (must match trading mode!)
+        :param candle_type: Candle type to use (spot, futures, funding_rate, ...)
         :return: (min, max, len)
         """
         df = self._ohlcv_load(pair, timeframe, None, candle_type)
         if df.empty:
             return (
-                datetime.fromtimestamp(0, tz=timezone.utc),
-                datetime.fromtimestamp(0, tz=timezone.utc),
+                datetime.fromtimestamp(0, tz=UTC),
+                datetime.fromtimestamp(0, tz=UTC),
                 0,
             )
         return df.iloc[0]["date"].to_pydatetime(), df.iloc[-1]["date"].to_pydatetime(), len(df)
 
     @abstractmethod
     def _ohlcv_load(
-        self, pair: str, timeframe: str, timerange: Optional[TimeRange], candle_type: CandleType
+        self, pair: str, timeframe: str, timerange: TimeRange | None, candle_type: CandleType
     ) -> DataFrame:
         """
         Internal method used to load data for one pair from disk.
@@ -136,16 +117,75 @@ class IDataHandler(ABC):
         :param timerange: Limit data to be loaded to this timerange.
                         Optionally implemented by subclasses to avoid loading
                         all data where possible.
-        :param candle_type: Any of the enum CandleType (must match trading mode!)
+        :param candle_type: Candle type to use (spot, futures, funding_rate, ...)
         :return: DataFrame with ohlcv data, or empty DataFrame
         """
+
+    @classmethod
+    def _empty_ohlcv_df(cls, candle_type: CandleType) -> DataFrame:
+        """
+        Empty dataframe carrying the canonical columns for this candle type.
+        :param candle_type: Candle type to use (spot, futures, funding_rate, ...)
+        :return: Empty DataFrame
+        """
+        return DataFrame(columns=get_candle_columns(candle_type))
+
+    @classmethod
+    def _normalize_columns(cls, df: DataFrame, pair: str, candle_type: CandleType) -> DataFrame:
+        """
+        Bring a dataframe read from storage into the layout for this candle type.
+
+        Handles files written in an older layout (e.g. funding rates stored as OHLCV
+        candles with the rate in "open") transparently - they are converted on read and
+        rewritten in the current layout the next time they are stored.
+        :param df: Dataframe as read from disk
+        :param pair: Pair the data is for - used for logging
+        :param candle_type: Candle type to use (spot, futures, funding_rate, ...)
+        :return: DataFrame with the canonical columns for this candle type
+        :raises ValueError: if the layout cannot be interpreted
+        """
+        columns = get_candle_columns(candle_type)
+        # Current layout - project and reorder. Checked first so a file that carries both
+        # the current columns and stale legacy ones is read as the current layout.
+        if set(columns).issubset(df.columns):
+            return df.loc[:, columns]
+        if candle_type == CandleType.FUNDING_RATE and set(OHLCV_COLUMNS).issubset(df.columns):
+            # Legacy layout, correctly named - the rate lives in "open"
+            logger.debug(f"Migrating legacy funding rate columns for {pair} on read.")
+            return df.rename(columns=FUNDING_RATE_LEGACY_RENAME).loc[:, columns]
+        return cls._normalize_columns_positional(df, pair, candle_type)
+
+    @classmethod
+    def _normalize_columns_positional(
+        cls, df: DataFrame, pair: str, candle_type: CandleType
+    ) -> DataFrame:
+        """
+        Width-based variant of _normalize_columns, for stores that don't persist column names.
+        :param df: Dataframe as read from disk
+        :param pair: Pair the data is for - used for logging
+        :param candle_type: Candle type to use (spot, futures, funding_rate, ...)
+        :return: DataFrame with the canonical columns for this candle type
+        :raises ValueError: if the width matches neither the current nor the legacy layout
+        """
+        columns = get_candle_columns(candle_type)
+        if df.shape[1] == len(columns):
+            df.columns = columns
+            return df
+        if candle_type == CandleType.FUNDING_RATE and df.shape[1] == len(OHLCV_COLUMNS):
+            logger.debug(f"Migrating legacy funding rate columns for {pair} on read.")
+            df.columns = OHLCV_COLUMNS
+            return df.rename(columns=FUNDING_RATE_LEGACY_RENAME).loc[:, columns]
+        raise ValueError(
+            f"Unexpected column count {df.shape[1]} for {pair}, {candle_type} - "
+            f"expected {len(columns)}."
+        )
 
     def ohlcv_purge(self, pair: str, timeframe: str, candle_type: CandleType) -> bool:
         """
         Remove data for this pair
         :param pair: Delete data for this pair.
         :param timeframe: Timeframe (e.g. "5m")
-        :param candle_type: Any of the enum CandleType (must match trading mode!)
+        :param candle_type: Candle type to use (spot, futures, funding_rate, ...)
         :return: True when deleted, false if file did not exist.
         """
         filename = self._pair_data_filename(self._datadir, pair, timeframe, candle_type)
@@ -163,21 +203,62 @@ class IDataHandler(ABC):
         :param pair: Pair
         :param timeframe: Timeframe this ohlcv data is for
         :param data: Data to append.
-        :param candle_type: Any of the enum CandleType (must match trading mode!)
+        :param candle_type: Candle type to use (spot, futures, funding_rate, ...)
         """
 
     @classmethod
-    def trades_get_pairs(cls, datadir: Path) -> List[str]:
+    def trades_get_available_data(cls, datadir: Path, trading_mode: TradingMode) -> list[str]:
+        """
+        Returns a list of all pairs with ohlcv data available in this datadir
+        :param datadir: Directory to search for ohlcv files
+        :param trading_mode: trading-mode to be used
+        :return: List of Tuples of (pair, timeframe, CandleType)
+        """
+        if trading_mode == TradingMode.FUTURES:
+            datadir = datadir.joinpath("futures")
+        _tmp = [
+            cls._TRADES_REGEX.search(p.name) for p in datadir.glob(f"*.{cls._get_file_extension()}")
+        ]
+        return [
+            cls.rebuild_pair_from_filename(match[1])
+            for match in _tmp
+            if match and len(match.groups()) > 1
+        ]
+
+    def trades_data_min_max(
+        self,
+        pair: str,
+        trading_mode: TradingMode,
+    ) -> tuple[datetime, datetime, int]:
+        """
+        Returns the min and max timestamp for the given pair's trades data.
+        :param pair: Pair to get min/max for
+        :param trading_mode: Trading mode to use (used to determine the filename)
+        :return: (min, max, len)
+        """
+        df = self._trades_load(pair, trading_mode)
+        if df.empty:
+            return (
+                datetime.fromtimestamp(0, tz=UTC),
+                datetime.fromtimestamp(0, tz=UTC),
+                0,
+            )
+        return (
+            to_datetime(df.iloc[0]["timestamp"], unit="ms", utc=True).to_pydatetime(),
+            to_datetime(df.iloc[-1]["timestamp"], unit="ms", utc=True).to_pydatetime(),
+            len(df),
+        )
+
+    @classmethod
+    def trades_get_pairs(cls, datadir: Path) -> list[str]:
         """
         Returns a list of all pairs for which trade data is available in this
         :param datadir: Directory to search for ohlcv files
         :return: List of Pairs
         """
         _ext = cls._get_file_extension()
-        _tmp = [
-            re.search(r"^(\S+)(?=\-trades." + _ext + ")", p.name)
-            for p in datadir.glob(f"*trades.{_ext}")
-        ]
+        _regex = re.compile(rf"^(\S+)(?=\-trades\.{re.escape(_ext)})")
+        _tmp = [_regex.search(p.name) for p in datadir.glob(f"*trades.{_ext}")]
         # Check if regex found something and only return these results to avoid exceptions.
         return [cls.rebuild_pair_from_filename(match[0]) for match in _tmp if match]
 
@@ -202,7 +283,7 @@ class IDataHandler(ABC):
 
     @abstractmethod
     def _trades_load(
-        self, pair: str, trading_mode: TradingMode, timerange: Optional[TimeRange] = None
+        self, pair: str, trading_mode: TradingMode, timerange: TimeRange | None = None
     ) -> DataFrame:
         """
         Load a pair from file, either .json.gz or .json
@@ -237,7 +318,7 @@ class IDataHandler(ABC):
         return False
 
     def trades_load(
-        self, pair: str, trading_mode: TradingMode, timerange: Optional[TimeRange] = None
+        self, pair: str, trading_mode: TradingMode, timerange: TimeRange | None = None
     ) -> DataFrame:
         """
         Load a pair from file, either .json.gz or .json
@@ -247,9 +328,13 @@ class IDataHandler(ABC):
         :param timerange: Timerange to load trades for - currently not implemented
         :return: List of trades
         """
-        trades = trades_df_remove_duplicates(
-            self._trades_load(pair, trading_mode, timerange=timerange)
-        )
+        try:
+            trades = self._trades_load(pair, trading_mode, timerange=timerange)
+        except Exception:
+            logger.exception(f"Error loading trades for {pair}")
+            return DataFrame(columns=DEFAULT_TRADES_COLUMNS)
+
+        trades = trades_df_remove_duplicates(trades)
 
         trades = trades_convert_types(trades)
         return trades
@@ -300,20 +385,20 @@ class IDataHandler(ABC):
     @staticmethod
     def rebuild_timeframe_from_filename(timeframe: str) -> str:
         """
-        converts timeframe from disk to file
-        Replaces mo with M (to avoid problems on case-insensitive filesystems)
+        Rebuild timeframe from filename - reverses timeframe_to_file()
+        Replaces Mo with M, e.g. 3Mo -> 3M
+        (Mo is used on disk to avoid problems on case-insensitive filesystems)
         """
-        return re.sub("1mo", "1M", timeframe, flags=re.IGNORECASE)
+        return re.sub(r"^(\d+)mo$", r"\1M", timeframe, flags=re.IGNORECASE)
 
     @staticmethod
     def rebuild_pair_from_filename(pair: str) -> str:
         """
         Rebuild pair name from filename
-        Assumes a asset name of max. 7 length to also support BTC-PERP and BTC-PERP:USD names.
+        Replaces the first '_' with '/' and the second '_' (if present) with ':'.
+        e.g. BTC_USDT -> BTC/USDT, BTC_USDT_USDT -> BTC/USDT:USDT
         """
-        res = re.sub(r"^(([A-Za-z\d]{1,10})|^([A-Za-z\-]{1,6}))(_)", r"\g<1>/", pair, count=1)
-        res = re.sub("_", ":", res, count=1)
-        return res
+        return pair.replace("_", "/", 1).replace("_", ":", 1)
 
     def ohlcv_load(
         self,
@@ -321,7 +406,7 @@ class IDataHandler(ABC):
         timeframe: str,
         candle_type: CandleType,
         *,
-        timerange: Optional[TimeRange] = None,
+        timerange: TimeRange | None = None,
         fill_missing: bool = True,
         drop_incomplete: bool = False,
         startup_candles: int = 0,
@@ -337,17 +422,23 @@ class IDataHandler(ABC):
         :param drop_incomplete: Drop last candle assuming it may be incomplete.
         :param startup_candles: Additional candles to load at the start of the period
         :param warn_no_data: Log a warning message when no data is found
-        :param candle_type: Any of the enum CandleType (must match trading mode!)
+        :param candle_type: Candle type to use (spot, futures, funding_rate, ...)
         :return: DataFrame with ohlcv data, or empty DataFrame
         """
         # Fix startup period
-        timerange_startup = deepcopy(timerange)
+        timerange_startup = timerange.copy() if timerange else None
         if startup_candles > 0 and timerange_startup:
             timerange_startup.subtract_start(timeframe_to_seconds(timeframe) * startup_candles)
 
         pairdf = self._ohlcv_load(
             pair, timeframe, timerange=timerange_startup, candle_type=candle_type
         )
+        if not pairdf.empty and candle_type == CandleType.FUNDING_RATE:
+            # Funding rate data is sometimes off by a couple of ms - floor to seconds
+            pairdf["date"] = pairdf["date"].dt.floor("s")
+            # Aliases only for funding rates
+            pairdf = add_candle_aliases(pairdf, candle_type)
+
         if self._check_empty_df(pairdf, pair, timeframe, candle_type, warn_no_data):
             return pairdf
         else:
@@ -366,6 +457,7 @@ class IDataHandler(ABC):
                 pair=pair,
                 fill_missing=fill_missing,
                 drop_incomplete=(drop_incomplete and enddate == pairdf.iloc[-1]["date"]),
+                candle_type=candle_type,
             )
             self._check_empty_df(pairdf, pair, timeframe, candle_type, warn_no_data)
             return pairdf
@@ -379,9 +471,7 @@ class IDataHandler(ABC):
         warn_no_data: bool,
         warn_price: bool = False,
     ) -> bool:
-        """
-        Warn on empty dataframe
-        """
+        """Warn on empty dataframe"""
         if pairdf.empty:
             if warn_no_data:
                 logger.warning(
@@ -424,18 +514,16 @@ class IDataHandler(ABC):
         :param timerange: Timerange specified for start and end dates
         """
 
-        if timerange.starttype == "date":
-            if pairdata.iloc[0]["date"] > timerange.startdt:
-                logger.warning(
-                    f"{pair}, {candle_type}, {timeframe}, "
-                    f"data starts at {pairdata.iloc[0]['date']:%Y-%m-%d %H:%M:%S}"
-                )
-        if timerange.stoptype == "date":
-            if pairdata.iloc[-1]["date"] < timerange.stopdt:
-                logger.warning(
-                    f"{pair}, {candle_type}, {timeframe}, "
-                    f"data ends at {pairdata.iloc[-1]['date']:%Y-%m-%d %H:%M:%S}"
-                )
+        if timerange.starttype == "date" and pairdata.iloc[0]["date"] > timerange.startdt:
+            logger.warning(
+                f"{pair}, {candle_type}, {timeframe}, "
+                f"data starts at {pairdata.iloc[0]['date']:%Y-%m-%d %H:%M:%S}"
+            )
+        if timerange.stoptype == "date" and pairdata.iloc[-1]["date"] < timerange.stopdt:
+            logger.warning(
+                f"{pair}, {candle_type}, {timeframe}, "
+                f"data ends at {pairdata.iloc[-1]['date']:%Y-%m-%d %H:%M:%S}"
+            )
 
     def rename_futures_data(
         self, pair: str, new_pair: str, timeframe: str, candle_type: CandleType
@@ -459,8 +547,15 @@ class IDataHandler(ABC):
         Applies to bybit and okx, where funding-fee and mark candles have different timeframes.
         """
         paircombs = self.ohlcv_get_available_data(self._datadir, TradingMode.FUTURES)
+        ff_timeframe_s = timeframe_to_seconds(ff_timeframe)
+
         funding_rate_combs = [
-            f for f in paircombs if f[2] == CandleType.FUNDING_RATE and f[1] != ff_timeframe
+            f
+            for f in paircombs
+            if f[2] == CandleType.FUNDING_RATE
+            and f[1] != ff_timeframe
+            # Only allow smaller timeframes to move from smaller to larger timeframes
+            and timeframe_to_seconds(f[1]) < ff_timeframe_s
         ]
 
         if funding_rate_combs:
@@ -483,7 +578,7 @@ class IDataHandler(ABC):
             Path(old_name).rename(new_name)
 
 
-def get_datahandlerclass(datatype: str) -> Type[IDataHandler]:
+def get_datahandlerclass(datatype: str) -> type[IDataHandler]:
     """
     Get datahandler class.
     Could be done using Resolvers, but since this may be called often and resolvers
@@ -501,9 +596,13 @@ def get_datahandlerclass(datatype: str) -> Type[IDataHandler]:
 
         return JsonGzDataHandler
     elif datatype == "hdf5":
-        from .hdf5datahandler import HDF5DataHandler
+        raise OperationalException(
+            "DEPRECATED: The hdf5 dataformat is deprecated and has been removed in 2025.1. "
+            "Please downgrade to 2024.12 and use the convert-data command to convert your data "
+            "to a supported format."
+            "We recommend using the feather format, as it is faster and is more space-efficient."
+        )
 
-        return HDF5DataHandler
     elif datatype == "feather":
         from .featherdatahandler import FeatherDataHandler
 
@@ -517,7 +616,7 @@ def get_datahandlerclass(datatype: str) -> Type[IDataHandler]:
 
 
 def get_datahandler(
-    datadir: Path, data_format: Optional[str] = None, data_handler: Optional[IDataHandler] = None
+    datadir: Path, data_format: str | None = None, data_handler: IDataHandler | None = None
 ) -> IDataHandler:
     """
     :param datadir: Folder to save data
