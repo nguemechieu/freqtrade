@@ -1,19 +1,39 @@
-"""
-Functions to convert data from one format to another
-"""
+"""Functions to convert data from one format to another"""
 
 import logging
-from typing import Dict
 
 import numpy as np
 import pandas as pd
 from pandas import DataFrame, to_datetime
 
-from freqtrade.constants import DEFAULT_DATAFRAME_COLUMNS, Config
+from freqtrade.candle_columns import (
+    ALL_CANDLE_VALUE_COLUMNS,
+    candle_type_is_ohlcv,
+    get_candle_agg_dict,
+    get_candle_columns,
+    get_candle_dtypes,
+)
+from freqtrade.constants import Config
 from freqtrade.enums import CandleType, TradingMode
 
 
 logger = logging.getLogger(__name__)
+
+
+def add_candle_aliases(dataframe: DataFrame, candle_type: CandleType | str | None) -> DataFrame:
+    """
+    Add the "open" compatibility alias to funding rate dataframes.
+
+    Funding rates used to be stored as candles with the rate in "open" - keeping that
+    column available for compatibility reasons.
+    Other candle-types will not need this, as they'll be introduced with correct columns.
+    :param dataframe: Dataframe to add the alias to - modified in place
+    :param candle_type: Candle type to use (spot, futures, funding_rate, ...)
+    :return: The same dataframe, for convenient chaining
+    """
+    if candle_type == CandleType.FUNDING_RATE and "funding_rate" in dataframe.columns:
+        dataframe["open"] = dataframe["funding_rate"]
+    return dataframe
 
 
 def ohlcv_to_dataframe(
@@ -23,6 +43,7 @@ def ohlcv_to_dataframe(
     *,
     fill_missing: bool = True,
     drop_incomplete: bool = True,
+    candle_type: CandleType = CandleType.SPOT,
 ) -> DataFrame:
     """
     Converts a list with candle (OHLCV) data (in format returned by ccxt.fetch_ohlcv)
@@ -33,74 +54,92 @@ def ohlcv_to_dataframe(
     :param fill_missing: fill up missing candles with 0 candles
                          (see ohlcv_fill_up_missing_data for details)
     :param drop_incomplete: Drop the last candle of the dataframe, assuming it's incomplete
+    :param candle_type: Candle type to use (spot, futures, funding_rate, ...)
     :return: DataFrame
     """
     logger.debug(f"Converting candle (OHLCV) data to dataframe for pair {pair}.")
-    cols = DEFAULT_DATAFRAME_COLUMNS
-    df = DataFrame(ohlcv, columns=cols)
+    df = DataFrame(ohlcv, columns=get_candle_columns(candle_type))
 
-    df["date"] = to_datetime(df["date"], unit="ms", utc=True)
+    # Floor date to seconds to account for exchange imprecisions
+    from freqtrade.exchange import timeframe_to_floor_freq
+
+    resample_interval = timeframe_to_floor_freq(timeframe)
+
+    df["date"] = (
+        to_datetime(df["date"], unit="ms", utc=True).dt.as_unit("ms").dt.floor(resample_interval)
+    )
 
     # Some exchanges return int values for Volume and even for OHLC.
     # Convert them since TA-LIB indicators used in the strategy assume floats
     # and fail with exception...
-    df = df.astype(
-        dtype={
-            "open": "float",
-            "high": "float",
-            "low": "float",
-            "close": "float",
-            "volume": "float",
-        }
-    )
+    df = df.astype(dtype=get_candle_dtypes(candle_type))
     return clean_ohlcv_dataframe(
-        df, timeframe, pair, fill_missing=fill_missing, drop_incomplete=drop_incomplete
+        df,
+        timeframe,
+        pair,
+        fill_missing=fill_missing,
+        drop_incomplete=drop_incomplete,
+        candle_type=candle_type,
     )
 
 
 def clean_ohlcv_dataframe(
-    data: DataFrame, timeframe: str, pair: str, *, fill_missing: bool, drop_incomplete: bool
+    dataframe: DataFrame,
+    timeframe: str,
+    pair: str,
+    *,
+    fill_missing: bool,
+    drop_incomplete: bool,
+    candle_type: CandleType = CandleType.SPOT,
 ) -> DataFrame:
     """
-    Cleanse a OHLCV dataframe by
+    Cleanse an OHLCV dataframe by
       * Grouping it by date (removes duplicate tics)
       * dropping last candles if requested
       * Filling up missing data (if requested)
-    :param data: DataFrame containing candle (OHLCV) data.
+      * Adding backwards-compatibility aliases for funding rate candles
+    :param dataframe: DataFrame containing candle (OHLCV) data.
     :param timeframe: timeframe (e.g. 5m). Used to fill up eventual missing data
     :param pair: Pair this data is for (used to warn if fillup was necessary)
     :param fill_missing: fill up missing candles with 0 candles
                          (see ohlcv_fill_up_missing_data for details)
     :param drop_incomplete: Drop the last candle of the dataframe, assuming it's incomplete
+    :param candle_type: Candle type to use (spot, futures, funding_rate, ...)
     :return: DataFrame
     """
     # group by index and aggregate results to eliminate duplicate ticks
-    data = data.groupby(by="date", as_index=False, sort=True).agg(
-        {
-            "open": "first",
-            "high": "max",
-            "low": "min",
-            "close": "last",
-            "volume": "max",
-        }
+    dataframe = dataframe.groupby(by="date", as_index=False, sort=True).agg(
+        get_candle_agg_dict(candle_type)
     )
     # eliminate partial candle
     if drop_incomplete:
-        data.drop(data.tail(1).index, inplace=True)
+        dataframe = dataframe.drop(dataframe.tail(1).index)
         logger.debug("Dropping last candle")
 
     if fill_missing:
-        return ohlcv_fill_up_missing_data(data, timeframe, pair)
-    else:
-        return data
+        dataframe = ohlcv_fill_up_missing_data(dataframe, timeframe, pair, candle_type=candle_type)
+    # The aggregation above drops any column that isn't aggregated - so aliases have to be
+    # (re-)added afterwards.
+    return add_candle_aliases(dataframe, candle_type)
 
 
-def ohlcv_fill_up_missing_data(dataframe: DataFrame, timeframe: str, pair: str) -> DataFrame:
+def ohlcv_fill_up_missing_data(
+    dataframe: DataFrame,
+    timeframe: str,
+    pair: str,
+    candle_type: CandleType = CandleType.SPOT,
+) -> DataFrame:
     """
     Fills up missing data with 0 volume rows,
     using the previous close as price for "open", "high", "low" and "close", volume is set to 0
 
+    Candle types that carry a single value (e.g. funding rates) have no candle to fabricate -
+    inventing one would silently make up rates - so they are returned unchanged.
     """
+    if not candle_type_is_ohlcv(candle_type):
+        logger.debug(f"Skipping fillup for {pair}, {timeframe} - not applicable to {candle_type}.")
+        return dataframe
+
     from freqtrade.exchange import timeframe_to_resample_freq
 
     ohlcv_dict = {"open": "first", "high": "max", "low": "min", "close": "last", "volume": "sum"}
@@ -118,7 +157,7 @@ def ohlcv_fill_up_missing_data(dataframe: DataFrame, timeframe: str, pair: str) 
             "low": df["close"],
         }
     )
-    df.reset_index(inplace=True)
+    df = df.reset_index()
     len_before = len(dataframe)
     len_after = len(df)
     pct_missing = (len_after - len_before) / len_before if len_before > 0 else 0
@@ -158,8 +197,8 @@ def trim_dataframe(
 
 
 def trim_dataframes(
-    preprocessed: Dict[str, DataFrame], timerange, startup_candles: int
-) -> Dict[str, DataFrame]:
+    preprocessed: dict[str, DataFrame], timerange, startup_candles: int
+) -> dict[str, DataFrame]:
     """
     Trim startup period from analyzed dataframes
     :param preprocessed: Dict of pair: dataframe
@@ -167,12 +206,12 @@ def trim_dataframes(
     :param startup_candles: Startup-candles that should be removed
     :return: Dict of trimmed dataframes
     """
-    processed: Dict[str, DataFrame] = {}
+    processed: dict[str, DataFrame] = {}
 
     for pair, df in preprocessed.items():
-        trimed_df = trim_dataframe(df, timerange, startup_candles=startup_candles)
-        if not trimed_df.empty:
-            processed[pair] = trimed_df
+        trimmed_df = trim_dataframe(df, timerange, startup_candles=startup_candles)
+        if not trimmed_df.empty:
+            processed[pair] = trimmed_df
         else:
             logger.warning(
                 f"{pair} has no data left after adjusting for startup candles, skipping."
@@ -180,9 +219,20 @@ def trim_dataframes(
     return processed
 
 
+def count_total_order_book(bids: list, asks: list) -> tuple[float, float]:
+    """
+    Calculate the total size of bids and asks in the order book and return them as a tuple.
+    :param bids: List of bid levels in the order book containing [price, size].
+    :param asks: List of ask levels in the order book containing [price, size].
+    :return: A tuple containing the total size of bids and asks in the order book.
+    """
+    order_book_bids = np.nansum(np.asarray([level[1] for level in bids], dtype=float))
+    order_book_asks = np.nansum(np.asarray([level[1] for level in asks], dtype=float))
+    return order_book_bids, order_book_asks
+
+
 def order_book_to_dataframe(bids: list, asks: list) -> DataFrame:
     """
-    TODO: This should get a dedicated test
     Gets order book list, returns dataframe with below format per suggested by creslin
     -------------------------------------------------------------------
      b_sum       b_size       bids       asks       a_size       a_sum
@@ -289,7 +339,7 @@ def reduce_dataframe_footprint(df: DataFrame) -> DataFrame:
 
     df_dtypes = df.dtypes
     for column, dtype in df_dtypes.items():
-        if column in ["open", "high", "low", "close", "volume"]:
+        if column in ALL_CANDLE_VALUE_COLUMNS:
             continue
         if dtype == np.float64:
             df_dtypes[column] = np.float32

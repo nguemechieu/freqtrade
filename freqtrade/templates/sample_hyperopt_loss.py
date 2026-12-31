@@ -1,6 +1,5 @@
 from datetime import datetime
 from math import exp
-from typing import Dict
 
 from pandas import DataFrame
 
@@ -41,13 +40,11 @@ class SampleHyperOptLoss(IHyperOptLoss):
         min_date: datetime,
         max_date: datetime,
         config: Config,
-        processed: Dict[str, DataFrame],
+        processed: dict[str, DataFrame],
         *args,
         **kwargs,
     ) -> float:
-        """
-        Objective function, returns smaller number for better results
-        """
+        """Objective function, returns smaller number for better results"""
         total_profit = results["profit_ratio"].sum()
         trade_duration = results["trade_duration"].mean()
 

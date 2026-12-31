@@ -1,12 +1,12 @@
 # pragma pylint: disable=missing-docstring
 import json
 import logging
+import platform
 import re
 from copy import deepcopy
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Optional
-from unittest.mock import MagicMock, Mock, PropertyMock
+from unittest.mock import MagicMock, PropertyMock
 
 import numpy as np
 import pandas as pd
@@ -16,12 +16,13 @@ from xdist.scheduler.loadscope import LoadScopeScheduling
 from freqtrade import constants
 from freqtrade.commands import Arguments
 from freqtrade.data.converter import ohlcv_to_dataframe, trades_list_to_df
-from freqtrade.edge import PairInfo
-from freqtrade.enums import CandleType, MarginMode, RunMode, SignalDirection, TradingMode
+from freqtrade.enums import CandleType, MarginMode, SignalDirection, TradingMode
 from freqtrade.exchange import Exchange, timeframe_to_minutes, timeframe_to_seconds
 from freqtrade.freqtradebot import FreqtradeBot
 from freqtrade.persistence import LocalTrade, Order, Trade, init_db
+from freqtrade.persistence.custom_data import _CustomData
 from freqtrade.resolvers import ExchangeResolver
+from freqtrade.system import set_mp_start_method
 from freqtrade.util import dt_now, dt_ts
 from freqtrade.worker import Worker
 from tests.conftest_trades import (
@@ -48,7 +49,7 @@ from tests.conftest_trades_usdt import (
 logging.getLogger("").setLevel(logging.INFO)
 
 
-# Do not mask numpy errors as warnings that no one read, raise the exсeption
+# Do not mask numpy errors as warnings that no one read, raise the exception
 np.seterr(all="raise")
 
 CURRENT_TEST_STRATEGY = "StrategyTestV3"
@@ -86,7 +87,6 @@ class FixtureScheduler(LoadScopeScheduling):
                 return exchange_id
             except Exception as e:
                 print(e)
-                pass
 
         return nodeid
 
@@ -124,10 +124,10 @@ def get_args(args):
     return Arguments(args).get_parsed_arg()
 
 
-def generate_trades_history(n_rows, start_date: Optional[datetime] = None, days=5):
+def generate_trades_history(n_rows, start_date: datetime | None = None, days=5):
     np.random.seed(42)
     if not start_date:
-        start_date = datetime(2020, 1, 1, tzinfo=timezone.utc)
+        start_date = datetime(2020, 1, 1, tzinfo=UTC)
 
         # Generate random data
     end_date = start_date + timedelta(days=days)
@@ -137,7 +137,7 @@ def generate_trades_history(n_rows, start_date: Optional[datetime] = None, days=
     random_timestamps_in_seconds = np.random.uniform(_start_timestamp, _end_timestamp, n_rows)
     timestamp = pd.to_datetime(random_timestamps_in_seconds, unit="s")
 
-    id = [
+    trade_id = [
         f"a{np.random.randint(1e6, 1e7 - 1)}cd{np.random.randint(100, 999)}" for _ in range(n_rows)
     ]
 
@@ -155,7 +155,7 @@ def generate_trades_history(n_rows, start_date: Optional[datetime] = None, days=
     df = pd.DataFrame(
         {
             "timestamp": timestamp,
-            "id": id,
+            "id": trade_id,
             "type": None,
             "side": side,
             "price": price,
@@ -165,29 +165,31 @@ def generate_trades_history(n_rows, start_date: Optional[datetime] = None, days=
     )
     df["date"] = pd.to_datetime(df["timestamp"], unit="ms", utc=True)
     df = df.sort_values("timestamp").reset_index(drop=True)
-    assert list(df.columns) == constants.DEFAULT_TRADES_COLUMNS + ["date"]
+    assert list(df.columns) == [*constants.DEFAULT_TRADES_COLUMNS, "date"]
     return df
 
 
-def generate_test_data(timeframe: str, size: int, start: str = "2020-07-05", random_seed=42):
+def generate_test_data(
+    timeframe: str, size: int, start: str = "2020-07-05", random_seed=42, base=20
+):
     np.random.seed(random_seed)
 
-    base = np.random.normal(20, 2, size=size)
+    base = np.random.normal(base, 2, size=size)
     if timeframe == "1y":
-        date = pd.date_range(start, periods=size, freq="1YS", tz="UTC")
+        date = pd.date_range(start, periods=size, freq="1YS", tz="UTC", unit="ms")
     elif timeframe == "1M":
-        date = pd.date_range(start, periods=size, freq="1MS", tz="UTC")
+        date = pd.date_range(start, periods=size, freq="1MS", tz="UTC", unit="ms")
     elif timeframe == "3M":
-        date = pd.date_range(start, periods=size, freq="3MS", tz="UTC")
+        date = pd.date_range(start, periods=size, freq="3MS", tz="UTC", unit="ms")
     elif timeframe == "1w" or timeframe == "7d":
-        date = pd.date_range(start, periods=size, freq="1W-MON", tz="UTC")
+        date = pd.date_range(start, periods=size, freq="1W-MON", tz="UTC", unit="ms")
     else:
         tf_mins = timeframe_to_minutes(timeframe)
         if tf_mins >= 1:
-            date = pd.date_range(start, periods=size, freq=f"{tf_mins}min", tz="UTC")
+            date = pd.date_range(start, periods=size, freq=f"{tf_mins}min", tz="UTC", unit="ms")
         else:
             tf_secs = timeframe_to_seconds(timeframe)
-            date = pd.date_range(start, periods=size, freq=f"{tf_secs}s", tz="UTC")
+            date = pd.date_range(start, periods=size, freq=f"{tf_secs}s", tz="UTC", unit="ms")
     df = pd.DataFrame(
         {
             "date": date,
@@ -205,28 +207,8 @@ def generate_test_data(timeframe: str, size: int, start: str = "2020-07-05", ran
 def generate_test_data_raw(timeframe: str, size: int, start: str = "2020-07-05", random_seed=42):
     """Generates data in the ohlcv format used by ccxt"""
     df = generate_test_data(timeframe, size, start, random_seed)
-    df["date"] = df.loc[:, "date"].astype(np.int64) // 1000 // 1000
-    return list(list(x) for x in zip(*(df[x].values.tolist() for x in df.columns)))
-
-
-# Source: https://stackoverflow.com/questions/29881236/how-to-mock-asyncio-coroutines
-# TODO: This should be replaced with AsyncMock once support for python 3.7 is dropped.
-def get_mock_coro(return_value=None, side_effect=None):
-    async def mock_coro(*args, **kwargs):
-        if side_effect:
-            if isinstance(side_effect, list):
-                effect = side_effect.pop(0)
-            else:
-                effect = side_effect
-            if isinstance(effect, Exception):
-                raise effect
-            if callable(effect):
-                return effect(*args, **kwargs)
-            return effect
-        else:
-            return return_value
-
-    return Mock(wraps=mock_coro)
+    df["date"] = df.loc[:, "date"].dt.as_unit("ms").astype("int64")
+    return [list(x) for x in zip(*(df[x].values.tolist() for x in df.columns), strict=False)]
 
 
 def patched_configuration_load_config_file(mocker, config) -> None:
@@ -236,27 +218,31 @@ def patched_configuration_load_config_file(mocker, config) -> None:
 
 
 def patch_exchange(
-    mocker, api_mock=None, id="binance", mock_markets=True, mock_supported_modes=True
+    mocker, api_mock=None, exchange="binance", mock_markets=True, mock_supported_modes=True
 ) -> None:
-    mocker.patch(f"{EXMS}._load_async_markets", return_value={})
     mocker.patch(f"{EXMS}.validate_config", MagicMock())
     mocker.patch(f"{EXMS}.validate_timeframes", MagicMock())
-    mocker.patch(f"{EXMS}.id", PropertyMock(return_value=id))
-    mocker.patch(f"{EXMS}.name", PropertyMock(return_value=id.title()))
-    mocker.patch(f"{EXMS}.precisionMode", PropertyMock(return_value=2))
+    mocker.patch(f"{EXMS}.check_time_offset", MagicMock())
+    mocker.patch(f"{EXMS}.id", PropertyMock(return_value=exchange))
+    mocker.patch(f"{EXMS}.name", PropertyMock(return_value=exchange.title()))
+    mocker.patch(f"{EXMS}.precisionMode", PropertyMock(return_value=2), create=True)
+    mocker.patch(f"{EXMS}.precision_mode_price", PropertyMock(return_value=2), create=True)
     # Temporary patch ...
     mocker.patch("freqtrade.exchange.bybit.Bybit.cache_leverage_tiers")
 
     if mock_markets:
+        mocker.patch(f"{EXMS}._load_async_markets", return_value={})
         if isinstance(mock_markets, bool):
             mock_markets = get_markets()
         mocker.patch(f"{EXMS}.markets", PropertyMock(return_value=mock_markets))
 
     if mock_supported_modes:
         mocker.patch(
-            f"freqtrade.exchange.{id}.{id.capitalize()}._supported_trading_mode_margin_pairs",
+            f"freqtrade.exchange.{exchange}.{exchange.capitalize()}"
+            "._supported_trading_mode_margin_pairs",
             PropertyMock(
                 return_value=[
+                    (TradingMode.SPOT, MarginMode.NONE),
                     (TradingMode.MARGIN, MarginMode.CROSS),
                     (TradingMode.MARGIN, MarginMode.ISOLATED),
                     (TradingMode.FUTURES, MarginMode.CROSS),
@@ -274,10 +260,10 @@ def patch_exchange(
 
 
 def get_patched_exchange(
-    mocker, config, api_mock=None, id="binance", mock_markets=True, mock_supported_modes=True
+    mocker, config, api_mock=None, exchange="binance", mock_markets=True, mock_supported_modes=True
 ) -> Exchange:
-    patch_exchange(mocker, api_mock, id, mock_markets, mock_supported_modes)
-    config["exchange"]["name"] = id
+    patch_exchange(mocker, api_mock, exchange, mock_markets, mock_supported_modes)
+    config["exchange"]["name"] = exchange
     try:
         exchange = ExchangeResolver.load_exchange(config, load_leverage_tiers=True)
     except ImportError:
@@ -294,24 +280,6 @@ def patch_whitelist(mocker, conf) -> None:
         "freqtrade.freqtradebot.FreqtradeBot._refresh_active_whitelist",
         MagicMock(return_value=conf["exchange"]["pair_whitelist"]),
     )
-
-
-def patch_edge(mocker) -> None:
-    # "ETH/BTC",
-    # "LTC/BTC",
-    # "XRP/BTC",
-    # "NEO/BTC"
-
-    mocker.patch(
-        "freqtrade.edge.Edge._cached_pairs",
-        mocker.PropertyMock(
-            return_value={
-                "NEO/BTC": PairInfo(-0.20, 0.66, 3.71, 0.50, 1.71, 10, 25),
-                "LTC/BTC": PairInfo(-0.21, 0.66, 3.71, 0.50, 1.71, 11, 20),
-            }
-        ),
-    )
-    mocker.patch("freqtrade.edge.Edge.calculate", MagicMock(return_value=True))
 
 
 # Functions for recurrent object patching
@@ -361,8 +329,8 @@ def patch_get_signal(
     exit_long=False,
     enter_short=False,
     exit_short=False,
-    enter_tag: Optional[str] = None,
-    exit_tag: Optional[str] = None,
+    enter_tag: str | None = None,
+    exit_tag: str | None = None,
 ) -> None:
     """
     :param mocker: mocker to patch IStrategy class
@@ -393,7 +361,7 @@ def patch_get_signal(
     freqtrade.exchange.refresh_latest_ohlcv = lambda p: None
 
 
-def create_mock_trades(fee, is_short: Optional[bool] = False, use_db: bool = True):
+def create_mock_trades(fee, is_short: bool | None = False, use_db: bool = True):
     """
     Create some fake trades ...
     :param is_short: Optional bool, None creates a mix of long and short trades.
@@ -431,9 +399,7 @@ def create_mock_trades(fee, is_short: Optional[bool] = False, use_db: bool = Tru
 
 
 def create_mock_trades_with_leverage(fee, use_db: bool = True):
-    """
-    Create some fake trades ...
-    """
+    """Create some fake trades ..."""
     if use_db:
         Trade.session.rollback()
 
@@ -472,10 +438,8 @@ def create_mock_trades_with_leverage(fee, use_db: bool = True):
         Trade.session.flush()
 
 
-def create_mock_trades_usdt(fee, is_short: Optional[bool] = False, use_db: bool = True):
-    """
-    Create some fake trades ...
-    """
+def create_mock_trades_usdt(fee, is_short: bool | None = False, use_db: bool = True):
+    """Create some fake trades ..."""
 
     def add_trade(trade):
         if use_db:
@@ -516,11 +480,70 @@ def patch_gc(mocker) -> None:
     mocker.patch("freqtrade.main.gc_set_threshold")
 
 
+@pytest.fixture(scope="session", autouse=True)
+def fixture_set_mp_start_method():
+    """
+    Patch multiprocessing start mode globally
+    Auto-used, runs once per session.
+    """
+    set_mp_start_method()
+
+
+def is_arm(include_aarch64: bool = False) -> bool:
+    machine = platform.machine()
+    if include_aarch64:
+        return "aarch64" in machine or "arm" in machine
+    return "arm" in machine
+
+
+def is_mac() -> bool:
+    machine = platform.system()
+    return "Darwin" in machine
+
+
+@pytest.fixture(autouse=True)
+def patch_torch_initlogs(mocker) -> None:
+    if is_mac():
+        # Mock torch import completely
+        import sys
+        import types
+
+        module_name = "torch"
+        mocked_module = types.ModuleType(module_name)
+        # SciPy's array-API dispatch probes ``torch.Tensor`` to classify inputs;
+        # expose a dummy so scipy.stats stays importable/usable under the mock.
+        mocked_module.Tensor = type("Tensor", (), {})
+        sys.modules[module_name] = mocked_module
+    else:
+        try:
+            mocker.patch("torch._logging._init_logs")
+        except ModuleNotFoundError:
+            # Allow running limited tests to run without freqAI dependencies
+            pass
+
+
 @pytest.fixture(autouse=True)
 def user_dir(mocker, tmp_path) -> Path:
     user_dir = tmp_path / "user_data"
     mocker.patch("freqtrade.configuration.configuration.create_userdata_dir", return_value=user_dir)
     return user_dir
+
+
+@pytest.fixture(autouse=True)
+def hide_local_config(mocker) -> None:
+    """
+    Hide a local user_data/config.json or ./config.json from the default config lookup.
+    Otherwise, an existing user config leaks into tests.
+    """
+    mocker.patch("freqtrade.commands.arguments.Arguments._find_default_config", return_value=None)
+
+
+@pytest.fixture()
+def keep_log_config_loggers(mocker):
+    # Mock the _handle_existing_loggers function to prevent it from disabling all loggers.
+    # This is necessary to keep all loggers active, and avoid random failures if
+    # this file is ran before the test_rest_client file.
+    mocker.patch("logging.config._handle_existing_loggers")
 
 
 @pytest.fixture(autouse=True)
@@ -543,6 +566,21 @@ def patch_coingecko(mocker) -> None:
         get_price=tickermock,
         get_coins_list=listmock,
     )
+
+
+@pytest.fixture(autouse=True)
+def dispose_db_engine():
+    """
+    Dispose the database engine after each test to release its pooled connection.
+    Without this, leaked connections accumulate and are finalized at random points
+    by the GC, emitting ResourceWarnings in unrelated tests.
+    """
+    yield
+    if (session := getattr(Trade, "session", None)) is not None:
+        bind = session.get_bind()
+        session.remove()
+        _CustomData.session.remove()
+        bind.dispose()
 
 
 @pytest.fixture(scope="function")
@@ -572,6 +610,7 @@ def get_default_conf(testdatadir):
         "cancel_open_orders_on_exit": False,
         "minimal_roi": {"40": 0.0, "30": 0.01, "20": 0.02, "0": 0.04},
         "dry_run_wallet": 1000,
+        "tradable_balance_ratio": 0.99,
         "stoploss": -0.10,
         "unfilledtimeout": {"entry": 10, "exit": 30},
         "entry_pricing": {
@@ -586,7 +625,8 @@ def get_default_conf(testdatadir):
         },
         "exchange": {
             "name": "binance",
-            "key": "key",
+            "api_key": "key",
+            "enable_ws": False,
             "secret": "secret",
             "pair_whitelist": ["ETH/BTC", "LTC/BTC", "XRP/BTC", "NEO/BTC"],
             "pair_blacklist": [
@@ -598,7 +638,7 @@ def get_default_conf(testdatadir):
         "telegram": {
             "enabled": False,
             "token": "token",
-            "chat_id": "0",
+            "chat_id": "1235",
             "notification_settings": {},
         },
         "datadir": Path(testdatadir),
@@ -612,8 +652,12 @@ def get_default_conf(testdatadir):
         "internals": {},
         "export": "none",
         "dataformat_ohlcv": "feather",
+        "dataformat_trades": "feather",
         "runmode": "dry_run",
+        "trading_mode": "spot",
+        "margin_mode": "",
         "candle_type_def": CandleType.SPOT,
+        "original_config": {},
     }
     return configuration
 
@@ -627,7 +671,8 @@ def get_default_conf_usdt(testdatadir):
             "exchange": {
                 "name": "binance",
                 "enabled": True,
-                "key": "key",
+                "api_key": "key",
+                "enable_ws": False,
                 "secret": "secret",
                 "pair_whitelist": [
                     "ETH/USDT",
@@ -950,6 +995,29 @@ def get_markets():
                 "amount": {"min": 1.0, "max": 90000000.0},
                 "price": {"min": None, "max": None},
                 "cost": {"min": 0.0001, "max": None},
+                "leverage": {
+                    "min": None,
+                    "max": None,
+                },
+            },
+            "info": {},
+        },
+        "ETC/BTC": {
+            "id": "ETCBTC",
+            "symbol": "ETC/BTC",
+            "base": "ETC",
+            "quote": "BTC",
+            "active": True,
+            "spot": True,
+            "swap": False,
+            "linear": None,
+            "type": "spot",
+            "contractSize": None,
+            "precision": {"base": 8, "quote": 8, "amount": 2, "price": 7},
+            "limits": {
+                "amount": {"min": 0.01, "max": 90000000.0},
+                "price": {"min": 1e-07, "max": 1000.0},
+                "cost": {"min": 0.0001, "max": 9000000.0},
                 "leverage": {
                     "min": None,
                     "max": None,
@@ -1550,9 +1618,7 @@ def markets_static():
 
 @pytest.fixture
 def shitcoinmarkets(markets_static):
-    """
-    Fixture with shitcoin markets - used to test filters in pairlists
-    """
+    """Fixture with shitcoin markets - used to test filters in pairlists"""
     shitmarkets = deepcopy(markets_static)
     shitmarkets.update(
         {
@@ -1723,15 +1789,6 @@ def limit_buy_order_open():
         "remaining": 90.99181073,
         "status": "open",
     }
-
-
-@pytest.fixture(scope="function")
-def limit_buy_order(limit_buy_order_open):
-    order = deepcopy(limit_buy_order_open)
-    order["status"] = "closed"
-    order["filled"] = order["amount"]
-    order["remaining"] = 0.0
-    return order
 
 
 @pytest.fixture
@@ -2184,7 +2241,7 @@ def tickers():
                 "first": None,
                 "last": 530.21,
                 "change": 0.558,
-                "percentage": None,
+                "percentage": 2.349,
                 "average": None,
                 "baseVolume": 72300.0659,
                 "quoteVolume": 37670097.3022171,
@@ -2206,7 +2263,7 @@ def tickers():
                 "first": None,
                 "last": 8603.67,
                 "change": -0.879,
-                "percentage": None,
+                "percentage": -8.95,
                 "average": None,
                 "baseVolume": 30414.604298,
                 "quoteVolume": 259629896.48584127,
@@ -2250,7 +2307,7 @@ def tickers():
                 "first": None,
                 "last": 129.28,
                 "change": 1.795,
-                "percentage": None,
+                "percentage": -2.5,
                 "average": None,
                 "baseVolume": 59698.79897,
                 "quoteVolume": 29132399.743954,
@@ -2547,31 +2604,6 @@ def buy_order_fee():
         "status": "closed",
         "fee": None,
     }
-
-
-@pytest.fixture(scope="function")
-def edge_conf(default_conf):
-    conf = deepcopy(default_conf)
-    conf["runmode"] = RunMode.DRY_RUN
-    conf["max_open_trades"] = -1
-    conf["tradable_balance_ratio"] = 0.5
-    conf["stake_amount"] = constants.UNLIMITED_STAKE_AMOUNT
-    conf["edge"] = {
-        "enabled": True,
-        "process_throttle_secs": 1800,
-        "calculate_since_number_of_days": 14,
-        "allowed_risk": 0.01,
-        "stoploss_range_min": -0.01,
-        "stoploss_range_max": -0.1,
-        "stoploss_range_step": -0.01,
-        "maximum_winrate": 0.80,
-        "minimum_expectancy": 0.20,
-        "min_trade_number": 15,
-        "max_trade_duration_minute": 1440,
-        "remove_pumps": False,
-    }
-
-    return conf
 
 
 @pytest.fixture
@@ -3157,7 +3189,7 @@ def leverage_tiers():
             },
             {
                 "minNotional": 5000000,
-                "maxNotional": 30000000,
+                "maxNotional": None,
                 "maintenanceMarginRate": 0.5,
                 "maxLeverage": 1,
                 "maintAmt": 1527500.0,
@@ -3393,6 +3425,37 @@ def leverage_tiers():
                 "maintenanceMarginRate": 0.5,
                 "maxLeverage": 1,
                 "maintAmt": 654500.0,
+            },
+        ],
+        "TIA/USDT:USDT": [
+            # Okx tier - these have a gap between maxNotional and the next minNotional
+            {
+                "minNotional": 0.0,
+                "maxNotional": 6500.0,
+                "maintenanceMarginRate": 0.0065,
+                "maxLeverage": 50.0,
+                "maintAmt": None,
+            },
+            {
+                "minNotional": 6501.0,
+                "maxNotional": 12000.0,
+                "maintenanceMarginRate": 0.01,
+                "maxLeverage": 40.0,
+                "maintAmt": None,
+            },
+            {
+                "minNotional": 12001.0,
+                "maxNotional": 25000.0,
+                "maintenanceMarginRate": 0.015,
+                "maxLeverage": 20.0,
+                "maintAmt": None,
+            },
+            {
+                "minNotional": 25001.0,
+                "maxNotional": 50000.0,
+                "maintenanceMarginRate": 0.02,
+                "maxLeverage": 18.18,
+                "maintAmt": None,
             },
         ],
     }

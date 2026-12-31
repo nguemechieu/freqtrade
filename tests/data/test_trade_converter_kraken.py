@@ -1,4 +1,4 @@
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from shutil import copytree
 from unittest.mock import PropertyMock
 
@@ -17,7 +17,7 @@ def test_import_kraken_trades_from_csv(testdatadir, tmp_path, caplog, default_co
 
     default_conf_usdt["exchange"]["name"] = "kraken"
 
-    patch_exchange(mocker, id="kraken")
+    patch_exchange(mocker, exchange="kraken")
     mocker.patch(
         f"{EXMS}.markets",
         PropertyMock(
@@ -38,6 +38,12 @@ def test_import_kraken_trades_from_csv(testdatadir, tmp_path, caplog, default_co
 
     copytree(testdatadir / "kraken/trades_csv", tmp_path / "trades_csv")
 
+    # A header and invalid numeric data should not corrupt valid records in mixed CSV input.
+    with (tmp_path / "trades_csv" / "BCHEUR.csv").open("a") as f:
+        f.write("\ntimestamp,price,amount\n")
+        f.write("1672531450,not-a-price,1\n")
+        f.write("1672531451,10,not-an-amount\n")
+
     import_kraken_trades_from_csv(default_conf_usdt, "feather")
     assert log_has("Found csv files for BCHEUR.", caplog)
     assert log_has("Converting pairs: BCH/EUR.", caplog)
@@ -49,12 +55,8 @@ def test_import_kraken_trades_from_csv(testdatadir, tmp_path, caplog, default_co
     trades = dh.trades_load("BCH_EUR", TradingMode.SPOT)
     assert len(trades) == 340
 
-    assert trades["date"].min().to_pydatetime() == datetime(
-        2023, 1, 1, 0, 3, 56, tzinfo=timezone.utc
-    )
-    assert trades["date"].max().to_pydatetime() == datetime(
-        2023, 1, 2, 23, 17, 3, tzinfo=timezone.utc
-    )
+    assert trades["date"].min().to_pydatetime() == datetime(2023, 1, 1, 0, 3, 56, tzinfo=UTC)
+    assert trades["date"].max().to_pydatetime() == datetime(2023, 1, 2, 23, 17, 3, tzinfo=UTC)
     # ID is not filled
     assert len(trades.loc[trades["id"] != ""]) == 0
 
