@@ -1,0 +1,148 @@
+name: Dependency and container security audit
+
+on:
+  push:
+    branches: [develop, stable]
+    paths:
+      - '**/requirements*.txt'
+      - 'requirements*.txt'
+      - 'pyproject.toml'
+      - 'Dockerfile'
+      - 'docker/**'
+      - '.github/workflows/security-audit.yml'
+  pull_request:
+    branches: [develop, stable]
+    paths:
+      - '**/requirements*.txt'
+      - 'requirements*.txt'
+      - 'pyproject.toml'
+      - 'Dockerfile'
+      - 'docker/**'
+      - '.github/workflows/security-audit.yml'
+  schedule:
+    - cron: '22 4 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: security-audit-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  python-audit:
+    name: Python audit (${{ matrix.profile }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - profile: core
+            requirements: requirements.txt
+          - profile: hyperopt
+            requirements: requirements-hyperopt.txt
+          - profile: freqai
+            requirements: requirements-freqai.txt
+          - profile: freqai-rl
+            requirements: requirements-freqai-rl.txt
+          - profile: development
+            requirements: requirements-dev.txt
+          - profile: client
+            requirements: ft_client/requirements.txt
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - name: Install audit tool
+        run: python -m pip install pip-audit==2.10.1
+      - name: Resolve direct and transitive dependencies
+        env:
+          REQUIREMENTS_FILE: ${{ matrix.requirements }}
+        run: |
+          python -m pip install --dry-run --ignore-installed --report resolution.json -r "$REQUIREMENTS_FILE"
+          python - <<'PY'
+          import json
+          from pathlib import Path
+
+          report = json.loads(Path("resolution.json").read_text())
+          packages = sorted(
+              f"{item['metadata']['name']}=={item['metadata']['version']}"
+              for item in report["install"]
+          )
+          if not packages:
+              raise SystemExit("Dependency resolution returned no packages")
+          Path("resolved-requirements.txt").write_text("\n".join(packages) + "\n")
+          print(f"Resolved {len(packages)} packages")
+          PY
+      - name: Audit exact resolved versions
+        run: |
+          python -m pip_audit --strict --no-deps --disable-pip \
+            --requirement resolved-requirements.txt --progress-spinner off \
+            --format json --output python-audit.json
+      - name: Upload Python audit report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: python-audit-${{ matrix.profile }}
+          path: |
+            resolved-requirements.txt
+            python-audit.json
+          if-no-files-found: warn
+          retention-days: 14
+
+  container-audit:
+    name: Docker runtime image audit
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build local runtime image (never push)
+        run: docker build --pull --file Dockerfile --tag freqtrade-security-audit:local .
+      - name: Scan OS and library vulnerabilities
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: image
+          image-ref: freqtrade-security-audit:local
+          scanners: vuln
+          vuln-type: os,library
+          severity: UNKNOWN,LOW,MEDIUM,HIGH,CRITICAL
+          ignore-unfixed: 'false'
+          format: json
+          output: container-audit.json
+          exit-code: '0'
+          cache: 'false'
+      - name: Fail on high or critical vulnerabilities
+        run: |
+          python3 - <<'PY'
+          import json
+          from collections import Counter
+          from pathlib import Path
+
+          report = json.loads(Path("container-audit.json").read_text())
+          if "Results" not in report:
+              raise SystemExit("Incomplete container scan report")
+          findings = [
+              vuln
+              for target in report["Results"]
+              for vuln in target.get("Vulnerabilities") or []
+          ]
+          counts = Counter(vuln.get("Severity", "UNKNOWN") for vuln in findings)
+          print("Container vulnerability counts:", dict(sorted(counts.items())))
+          if counts["HIGH"] or counts["CRITICAL"]:
+              raise SystemExit("High or critical container vulnerabilities require review")
+          PY
+      - name: Upload container audit report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: container-audit
+          path: container-audit.json
+          if-no-files-found: warn
+          retention-days: 14
