@@ -1,14 +1,21 @@
 import logging
 import time
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any
 
 import pandas as pd
+from rich.text import Text
 
 from freqtrade.constants import Config
 from freqtrade.exceptions import OperationalException
 from freqtrade.optimize.analysis.lookahead import LookaheadAnalysis
 from freqtrade.resolvers import StrategyResolver
+from freqtrade.util import (
+    CustomProgress,
+    get_dry_run_wallet,
+    get_progress_tracker,
+    print_rich_table,
+)
 
 
 logger = logging.getLogger(__name__)
@@ -17,7 +24,9 @@ logger = logging.getLogger(__name__)
 class LookaheadAnalysisSubFunctions:
     @staticmethod
     def text_table_lookahead_analysis_instances(
-        config: Dict[str, Any], lookahead_instances: List[LookaheadAnalysis]
+        config: dict[str, Any],
+        lookahead_instances: list[LookaheadAnalysis],
+        caption: str | None = None,
     ):
         headers = [
             "filename",
@@ -35,9 +44,11 @@ class LookaheadAnalysisSubFunctions:
                     [
                         inst.strategy_obj["location"].parts[-1],
                         inst.strategy_obj["name"],
-                        "too few trades caught "
-                        f"({inst.current_analysis.total_signals}/{config['minimum_trade_amount']})."
-                        f"Test failed.",
+                        (
+                            "too few trades caught "
+                            f"({inst.current_analysis.total_signals}/{config['minimum_trade_amount']})."
+                            f"Test failed."
+                        ),
                     ]
                 )
             elif inst.failed_bias_check:
@@ -53,21 +64,23 @@ class LookaheadAnalysisSubFunctions:
                     [
                         inst.strategy_obj["location"].parts[-1],
                         inst.strategy_obj["name"],
-                        inst.current_analysis.has_bias,
+                        Text("Yes", style="bold red")
+                        if inst.current_analysis.has_bias
+                        else Text("No", style="bold green"),
                         inst.current_analysis.total_signals,
                         inst.current_analysis.false_entry_signals,
                         inst.current_analysis.false_exit_signals,
                         ", ".join(inst.current_analysis.false_indicators),
                     ]
                 )
-        from tabulate import tabulate
 
-        table = tabulate(data, headers=headers, tablefmt="orgtbl")
-        print(table)
-        return table, headers, data
+        print_rich_table(
+            data, headers, summary="Lookahead Analysis", table_kwargs={"caption": caption}
+        )
+        return data
 
     @staticmethod
-    def export_to_csv(config: Dict[str, Any], lookahead_analysis: List[LookaheadAnalysis]):
+    def export_to_csv(config: dict[str, Any], lookahead_analysis: list[LookaheadAnalysis]):
         def add_or_update_row(df, row_data):
             if (
                 (df["filename"] == row_data["filename"]) & (df["strategy"] == row_data["strategy"])
@@ -120,14 +133,14 @@ class LookaheadAnalysisSubFunctions:
                 csv_df = add_or_update_row(csv_df, new_row_data)
 
         # Fill NaN values with a default value (e.g., 0)
-        csv_df["total_signals"] = csv_df["total_signals"].astype(int).fillna(0)
-        csv_df["biased_entry_signals"] = csv_df["biased_entry_signals"].astype(int).fillna(0)
-        csv_df["biased_exit_signals"] = csv_df["biased_exit_signals"].astype(int).fillna(0)
+        csv_df["total_signals"] = csv_df["total_signals"].astype("int64").fillna(0)
+        csv_df["biased_entry_signals"] = csv_df["biased_entry_signals"].astype("int64").fillna(0)
+        csv_df["biased_exit_signals"] = csv_df["biased_exit_signals"].astype("int64").fillna(0)
 
         # Convert columns to integers
-        csv_df["total_signals"] = csv_df["total_signals"].astype(int)
-        csv_df["biased_entry_signals"] = csv_df["biased_entry_signals"].astype(int)
-        csv_df["biased_exit_signals"] = csv_df["biased_exit_signals"].astype(int)
+        csv_df["total_signals"] = csv_df["total_signals"].astype("int64")
+        csv_df["biased_entry_signals"] = csv_df["biased_entry_signals"].astype("int64")
+        csv_df["biased_exit_signals"] = csv_df["biased_exit_signals"].astype("int64")
 
         logger.info(f"saving {config['lookahead_analysis_exportfilename']}")
         csv_df.to_csv(config["lookahead_analysis_exportfilename"], index=False)
@@ -139,25 +152,33 @@ class LookaheadAnalysisSubFunctions:
             config["enable_protections"] = False
             logger.info(
                 "Protections were enabled. "
-                "Disabling protections now "
-                "since they could otherwise produce false positives."
+                "Disabling protections now since they can produce false positives."
             )
+        if not config.get("lookahead_allow_limit_orders", False):
+            logger.info("Forced order_types to market orders.")
+            config["order_types"] = {
+                "entry": "market",
+                "exit": "market",
+                "stoploss": "market",
+                "stoploss_on_exchange": False,
+            }
+            # Adjust Pricing to not fail when order types are forced to market orders
+            config["entry_pricing"] = {**config.get("entry_pricing", {}), "price_side": "other"}
+            config["exit_pricing"] = {**config.get("exit_pricing", {}), "price_side": "other"}
+
+        else:
+            logger.info("Using configured order_types, skipping order_types override.")
+
         if config["targeted_trade_amount"] < config["minimum_trade_amount"]:
             # this combo doesn't make any sense.
             raise OperationalException(
                 "Targeted trade amount can't be smaller than minimum trade amount."
             )
-        if len(config["pairs"]) > config.get("max_open_trades", 0):
-            logger.info(
-                "Max_open_trades were less than amount of pairs "
-                "or defined in the strategy. "
-                "Set max_open_trades to amount of pairs "
-                "just to avoid false positives."
-            )
-            config["max_open_trades"] = len(config["pairs"])
+        config["max_open_trades"] = -1
+        logger.info("Forced max_open_trades to -1 (same amount as there are pairs)")
 
         min_dry_run_wallet = 1000000000
-        if config["dry_run_wallet"] < min_dry_run_wallet:
+        if get_dry_run_wallet(config) < min_dry_run_wallet:
             logger.info(
                 "Dry run wallet was not set to 1 billion, pushing it up there "
                 "just to avoid false positives"
@@ -192,11 +213,13 @@ class LookaheadAnalysisSubFunctions:
         return config
 
     @staticmethod
-    def initialize_single_lookahead_analysis(config: Config, strategy_obj: Dict[str, Any]):
+    def initialize_single_lookahead_analysis(
+        config: Config, strategy_obj: dict[str, Any], progress: CustomProgress
+    ):
         logger.info(f"Bias test of {Path(strategy_obj['location']).name} started.")
         start = time.perf_counter()
         current_instance = LookaheadAnalysis(config, strategy_obj)
-        current_instance.start()
+        current_instance.start(progress)
         elapsed = time.perf_counter() - start
         logger.info(
             f"Checking look ahead bias via backtests "
@@ -225,20 +248,42 @@ class LookaheadAnalysisSubFunctions:
             strategy_list = [config["strategy"]]
 
         # check if strategies can be properly loaded, only check them if they can be.
-        for strat in strategy_list:
-            for strategy_obj in strategy_objs:
-                if strategy_obj["name"] == strat and strategy_obj not in strategy_list:
-                    lookaheadAnalysis_instances.append(
-                        LookaheadAnalysisSubFunctions.initialize_single_lookahead_analysis(
-                            config, strategy_obj
+        with get_progress_tracker() as progress:
+            strategy_task = (
+                progress.add_task("Lookahead analysis", total=len(strategy_list))
+                if len(strategy_list) > 1
+                else None
+            )
+            for strat in strategy_list:
+                for strategy_obj in strategy_objs:
+                    if strategy_obj["name"] == strat and strategy_obj not in strategy_list:
+                        if strategy_task is not None:
+                            progress.update(strategy_task, description=f"Analyzing {strat}")
+                        lookaheadAnalysis_instances.append(
+                            LookaheadAnalysisSubFunctions.initialize_single_lookahead_analysis(
+                                config, strategy_obj, progress
+                            )
                         )
-                    )
-                    break
+                        break
+                if strategy_task is not None:
+                    progress.update(strategy_task, advance=1)
 
         # report the results
         if lookaheadAnalysis_instances:
+            caption: str | None = None
+            if any(
+                any(
+                    indicator.startswith("&")
+                    for indicator in inst.current_analysis.false_indicators
+                )
+                for inst in lookaheadAnalysis_instances
+            ):
+                caption = (
+                    "Any indicators in 'biased_indicators' which are used within "
+                    "set_freqai_targets() can be ignored."
+                )
             LookaheadAnalysisSubFunctions.text_table_lookahead_analysis_instances(
-                config, lookaheadAnalysis_instances
+                config, lookaheadAnalysis_instances, caption=caption
             )
             if config.get("lookahead_analysis_exportfilename") is not None:
                 LookaheadAnalysisSubFunctions.export_to_csv(config, lookaheadAnalysis_instances)

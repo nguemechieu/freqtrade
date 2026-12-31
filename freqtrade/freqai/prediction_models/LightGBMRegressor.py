@@ -1,10 +1,12 @@
 import logging
-from typing import Any, Dict
+from collections.abc import Callable
+from typing import Any
 
 from lightgbm import LGBMRegressor
 
 from freqtrade.freqai.base_models.BaseRegressionModel import BaseRegressionModel
 from freqtrade.freqai.data_kitchen import FreqaiDataKitchen
+from freqtrade.freqai.tensorboard import LightGBMCallback
 
 
 logger = logging.getLogger(__name__)
@@ -20,7 +22,7 @@ class LightGBMRegressor(BaseRegressionModel):
     top level config.json file.
     """
 
-    def fit(self, data_dictionary: Dict, dk: FreqaiDataKitchen, **kwargs) -> Any:
+    def fit(self, data_dictionary: dict, dk: FreqaiDataKitchen, **kwargs) -> Any:
         """
         User sets up the training and test data to fit their desired model here
         :param data_dictionary: the dictionary holding all data for train, test,
@@ -42,6 +44,11 @@ class LightGBMRegressor(BaseRegressionModel):
 
         model = LGBMRegressor(**self.model_training_parameters)
 
+        activate_tensorboard = self.freqai_info.get("activate_tensorboard", True)
+        callbacks: list[Callable[..., Any]] = []
+        if LightGBMCallback is not None:
+            callbacks = [LightGBMCallback(dk.data_path, activate_tensorboard)]
+
         model.fit(
             X=X,
             y=y,
@@ -49,6 +56,7 @@ class LightGBMRegressor(BaseRegressionModel):
             sample_weight=train_weights,
             eval_sample_weight=[eval_weights],
             init_model=init_model,
+            callbacks=callbacks,
         )
 
         return model

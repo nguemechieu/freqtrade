@@ -1,8 +1,6 @@
 # pragma pylint: disable=attribute-defined-outside-init
 
-"""
-This module load custom strategies
-"""
+"""This module load custom strategies"""
 
 import logging
 import tempfile
@@ -10,13 +8,13 @@ from base64 import urlsafe_b64decode
 from inspect import getfullargspec
 from os import walk
 from pathlib import Path
-from typing import Any, List, Optional
+from typing import Any
 
 from freqtrade.configuration.config_validation import validate_migrated_strategy_settings
 from freqtrade.constants import REQUIRED_ORDERTIF, REQUIRED_ORDERTYPES, USERPATH_STRATEGIES, Config
 from freqtrade.enums import TradingMode
 from freqtrade.exceptions import OperationalException
-from freqtrade.resolvers import IResolver
+from freqtrade.resolvers.iresolver import IResolver
 from freqtrade.strategy.interface import IStrategy
 
 
@@ -24,9 +22,7 @@ logger = logging.getLogger(__name__)
 
 
 class StrategyResolver(IResolver):
-    """
-    This class contains the logic to load custom strategy class
-    """
+    """This class contains the logic to load custom strategy class"""
 
     object_type = IStrategy
     object_type_str = "Strategy"
@@ -35,7 +31,7 @@ class StrategyResolver(IResolver):
     extra_path = "strategy_path"
 
     @staticmethod
-    def load_strategy(config: Optional[Config] = None) -> IStrategy:
+    def load_strategy(config: Config | None = None) -> IStrategy:
         """
         Load the custom class from config parameter
         :param config: configuration dictionary or None
@@ -51,10 +47,10 @@ class StrategyResolver(IResolver):
         strategy: IStrategy = StrategyResolver._load_strategy(
             strategy_name, config=config, extra_dir=config.get("strategy_path")
         )
-        strategy.ft_load_params_from_file()
+        strategy.ft_set_special_params_from_file()
         # Set attributes
         # Check if we need to override configuration
-        #             (Attribute name,                    default,     subkey)
+        # (Attribute name, default, subkey)
         attributes = [
             ("minimal_roi", {"0": 10.0}),
             ("timeframe", None),
@@ -69,7 +65,6 @@ class StrategyResolver(IResolver):
             ("order_time_in_force", None),
             ("stake_currency", None),
             ("stake_amount", None),
-            ("protections", None),
             ("startup_candle_count", None),
             ("unfilledtimeout", None),
             ("use_exit_signal", True),
@@ -80,7 +75,7 @@ class StrategyResolver(IResolver):
             ("ignore_buying_expired_candle_after", 0),
             ("position_adjustment_enable", False),
             ("max_entry_position_adjustment", -1),
-            ("max_open_trades", -1),
+            ("max_open_trades", float("inf")),
         ]
         for attribute, default in attributes:
             StrategyResolver._override_attribute_helper(strategy, config, attribute, default)
@@ -88,7 +83,7 @@ class StrategyResolver(IResolver):
         # Loop this list again to have output combined
         for attribute, _ in attributes:
             if attribute in config:
-                logger.info("Strategy using %s: %s", attribute, config[attribute])
+                logger.info(f"Strategy using {attribute}: {config[attribute]}")
 
         StrategyResolver._normalize_attributes(strategy)
 
@@ -110,9 +105,8 @@ class StrategyResolver(IResolver):
             # Ensure Properties are not overwritten
             setattr(strategy, attribute, config[attribute])
             logger.info(
-                "Override strategy '%s' with value in config file: %s.",
-                attribute,
-                config[attribute],
+                f"Override strategy '{attribute}' with value from the configuration: "
+                f"{config[attribute]}.",
             )
         elif hasattr(strategy, attribute):
             val = getattr(strategy, attribute)
@@ -130,9 +124,7 @@ class StrategyResolver(IResolver):
 
     @staticmethod
     def _normalize_attributes(strategy: IStrategy) -> IStrategy:
-        """
-        Normalize attributes to have the correct type.
-        """
+        """Normalize attributes to have the correct type."""
         # Sort and apply type conversions
         if hasattr(strategy, "minimal_roi"):
             strategy.minimal_roi = dict(
@@ -152,7 +144,9 @@ class StrategyResolver(IResolver):
         # Ensure necessary migrations are performed first.
         validate_migrated_strategy_settings(strategy.config)
 
-        if not all(k in strategy.order_types for k in REQUIRED_ORDERTYPES):
+        if not strategy.order_types or not all(
+            k in strategy.order_types for k in REQUIRED_ORDERTYPES
+        ):
             raise ImportError(
                 f"Impossible to load Strategy '{strategy.__class__.__name__}'. "
                 f"Order-types mapping is incomplete."
@@ -243,11 +237,19 @@ class StrategyResolver(IResolver):
         if has_after_fill:
             strategy._ft_stop_uses_after_fill = True
 
+        if check_override(strategy, IStrategy, "adjust_order_price") and (
+            check_override(strategy, IStrategy, "adjust_entry_price")
+            or check_override(strategy, IStrategy, "adjust_exit_price")
+        ):
+            raise OperationalException(
+                "If you implement `adjust_order_price`, `adjust_entry_price` and "
+                "`adjust_exit_price` will not be used. Please pick one approach for your strategy."
+            )
         return strategy
 
     @staticmethod
     def _load_strategy(
-        strategy_name: str, config: Config, extra_dir: Optional[str] = None
+        strategy_name: str, config: Config, extra_dir: str | None = None
     ) -> IStrategy:
         """
         Search and loads the specified strategy.
@@ -257,7 +259,7 @@ class StrategyResolver(IResolver):
         :return: Strategy instance or None
         """
         if config.get("recursive_strategy_search", False):
-            extra_dirs: List[str] = [
+            extra_dirs: list[str] = [
                 path[0] for path in walk(f"{config['user_data_dir']}/{USERPATH_STRATEGIES}")
             ]  # sub-directories
         else:
@@ -311,9 +313,9 @@ def warn_deprecated_setting(strategy: IStrategy, old: str, new: str, error=False
         setattr(strategy, new, getattr(strategy, f"{old}"))
 
 
-def check_override(object, parentclass, attribute):
+def check_override(obj, parentclass, attribute: str):
     """
-    Checks if a object overrides the parent class attribute.
+    Checks if an object overrides the parent class attribute.
     :returns: True if the object is overridden.
     """
-    return getattr(type(object), attribute) != getattr(parentclass, attribute)
+    return getattr(type(obj), attribute) != getattr(parentclass, attribute)

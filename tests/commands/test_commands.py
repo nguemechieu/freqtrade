@@ -1,5 +1,7 @@
 import json
 import re
+import shutil
+import signal
 from datetime import datetime, timedelta
 from io import BytesIO
 from pathlib import Path
@@ -11,14 +13,18 @@ import pytest
 from freqtrade.commands import (
     start_backtesting_show,
     start_convert_data,
+    start_convert_db,
     start_convert_trades,
     start_create_userdir,
     start_download_data,
+    start_edge,
     start_hyperopt_list,
     start_hyperopt_show,
     start_install_ui,
     start_list_data,
     start_list_exchanges,
+    start_list_freqAI_models,
+    start_list_hyperopt_loss_functions,
     start_list_markets,
     start_list_strategies,
     start_list_timeframes,
@@ -30,20 +36,18 @@ from freqtrade.commands import (
     start_trading,
     start_webserver,
 )
-from freqtrade.commands.db_commands import start_convert_db
-from freqtrade.commands.deploy_commands import (
+from freqtrade.commands.deploy_ui import (
     clean_ui_subdir,
     download_and_install_ui,
     get_ui_download_url,
     read_ui_version,
 )
-from freqtrade.commands.list_commands import start_list_freqAI_models
 from freqtrade.configuration import setup_utils_configuration
 from freqtrade.enums import RunMode
 from freqtrade.exceptions import OperationalException
 from freqtrade.persistence.models import init_db
 from freqtrade.persistence.pairlock_middleware import PairLocks
-from freqtrade.util import dt_floor_day, dt_now, dt_utc
+from freqtrade.util import dt_utc
 from tests.conftest import (
     CURRENT_TEST_STRATEGY,
     EXMS,
@@ -80,6 +84,30 @@ def test_setup_utils_configuration():
     assert config["dry_run"] is False
 
 
+def test_setup_utils_configuration_download_convert_flag():
+    args = [
+        "download-data",
+        "--exchange",
+        "kraken",
+        "--pairs",
+        "ETH/USDT",
+        "--dl-trades",
+        "--convert",
+        "-t",
+        "1m",
+        "--timerange",
+        "20260101-",
+        "--config",
+        "tests/testdata/testconfigs/main_test_config.json",
+    ]
+
+    config = setup_utils_configuration(get_args(args), RunMode.UTIL_EXCHANGE)
+
+    assert config["download_trades"] is True
+    assert config["convert_trades"] is True
+    assert config["timeframes"] == ["1m"]
+
+
 def test_start_trading_fail(mocker, caplog):
     mocker.patch("freqtrade.worker.Worker.run", MagicMock(side_effect=OperationalException))
 
@@ -99,6 +127,24 @@ def test_start_trading_fail(mocker, caplog):
     assert exitmock.call_count == 0
 
 
+def test_start_trading_sigterm(mocker):
+    mocker.patch(
+        "freqtrade.worker.Worker.run",
+        MagicMock(side_effect=lambda: signal.raise_signal(signal.SIGTERM)),
+    )
+    mocker.patch("freqtrade.worker.Worker.__init__", MagicMock(return_value=None))
+    exitmock = mocker.patch("freqtrade.worker.Worker.exit", MagicMock())
+    args = ["trade", "-c", "tests/testdata/testconfigs/main_test_config.json"]
+
+    original_handler = signal.getsignal(signal.SIGTERM)
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            start_trading(get_args(args))
+    finally:
+        signal.signal(signal.SIGTERM, original_handler)
+    assert exitmock.call_count == 1
+
+
 def test_start_webserver(mocker, caplog):
     api_server_mock = mocker.patch(
         "freqtrade.rpc.api_server.ApiServer",
@@ -116,7 +162,7 @@ def test_list_exchanges(capsys):
 
     start_list_exchanges(get_args(args))
     captured = capsys.readouterr()
-    assert re.match(r"Exchanges available for Freqtrade.*", captured.out)
+    assert re.search(r".*Exchanges available for Freqtrade.*", captured.out)
     assert re.search(r".*binance.*", captured.out)
     assert re.search(r".*bybit.*", captured.out)
 
@@ -130,6 +176,8 @@ def test_list_exchanges(capsys):
     captured = capsys.readouterr()
     assert re.search(r"^binance$", captured.out, re.MULTILINE)
     assert re.search(r"^bybit$", captured.out, re.MULTILINE)
+    # An exchange not supporting futures
+    assert re.search(r"^kraken$", captured.out, re.MULTILINE)
 
     # Test with --all
     args = [
@@ -139,10 +187,10 @@ def test_list_exchanges(capsys):
 
     start_list_exchanges(get_args(args))
     captured = capsys.readouterr()
-    assert re.match(r"All exchanges supported by the ccxt library.*", captured.out)
+    assert re.search(r"All exchanges supported by the ccxt library.*", captured.out)
     assert re.search(r".*binance.*", captured.out)
     assert re.search(r".*bingx.*", captured.out)
-    assert re.search(r".*bitmex.*", captured.out)
+    assert re.search(r".*poloniex.*", captured.out)
 
     # Test with --one-column --all
     args = [
@@ -155,7 +203,60 @@ def test_list_exchanges(capsys):
     captured = capsys.readouterr()
     assert re.search(r"^binance$", captured.out, re.MULTILINE)
     assert re.search(r"^bingx$", captured.out, re.MULTILINE)
-    assert re.search(r"^bitmex$", captured.out, re.MULTILINE)
+    assert re.search(r"^poloniex$", captured.out, re.MULTILINE)
+
+    # Only dex
+    args = [
+        "list-exchanges",
+        "--dex",
+    ]
+
+    start_list_exchanges(get_args(args))
+    captured = capsys.readouterr()
+    assert re.search(r"Exchanges available for Freqtrade.*", captured.out)
+    assert not re.search(r".*binance.*", captured.out)
+    assert not re.search(r".*bingx.*", captured.out)
+    assert re.search(r".*hyperliquid.*", captured.out)
+
+    # Only futures
+    args = [
+        "list-exchanges",
+        "--trading-mode",
+        "futures",
+    ]
+
+    start_list_exchanges(get_args(args))
+    captured = capsys.readouterr()
+    assert re.search(r"Exchanges available for Freqtrade.*", captured.out)
+    assert re.search(r".*binance.*", captured.out)
+    assert re.search(r"\bkrakenfutures\b", captured.out)
+    assert not re.search(r"\bokxus\b", captured.out)
+
+    # Search - case-insensitive, matching exchange name or class name
+    args = [
+        "list-exchanges",
+        "--search",
+        "BIN",
+    ]
+
+    start_list_exchanges(get_args(args))
+    captured = capsys.readouterr()
+    assert re.search(r"Exchanges available for Freqtrade.*", captured.out)
+    assert re.search(r"\bbinance\b", captured.out)
+    assert re.search(r"\bbingx\b", captured.out)
+    assert not re.search(r"\bbybit\b", captured.out)
+
+    args = [
+        "list-exchanges",
+        "--one-column",
+        "--search",
+        "Binance US",
+    ]
+
+    start_list_exchanges(get_args(args))
+    captured = capsys.readouterr()
+    # Only matches the exchange name ("Binance US", "Binance USDⓈ-M"), not the class name
+    assert captured.out.splitlines() == ["binanceus", "binanceusdm"]
 
 
 def test_list_timeframes(mocker, capsys):
@@ -167,7 +268,9 @@ def test_list_timeframes(mocker, capsys):
         "1h": "hour",
         "1d": "day",
     }
-    patch_exchange(mocker, api_mock=api_mock, id="bybit")
+    api_mock.options = {}
+
+    patch_exchange(mocker, api_mock=api_mock, exchange="bybit")
     args = [
         "list-timeframes",
     ]
@@ -213,7 +316,7 @@ def test_list_timeframes(mocker, capsys):
         "1d": "1d",
         "3d": "3d",
     }
-    patch_exchange(mocker, api_mock=api_mock, id="binance")
+    patch_exchange(mocker, api_mock=api_mock, exchange="binance")
     # Test with --exchange binance
     args = [
         "list-timeframes",
@@ -255,10 +358,56 @@ def test_list_timeframes(mocker, capsys):
     assert re.search(r"^1h$", captured.out, re.MULTILINE)
     assert re.search(r"^1d$", captured.out, re.MULTILINE)
 
+    api_mock.options = {
+        "timeframes": {
+            "spot": {"1m": "1m", "5m": "5m", "15m": "15m"},
+            "swap": {"1m": "1m", "15m": "15m", "1h": "1h"},
+        }
+    }
+
+    args = [
+        "list-timeframes",
+        "--exchange",
+        "binance",
+    ]
+    start_list_timeframes(get_args(args))
+    captured = capsys.readouterr()
+    assert re.match(
+        "Timeframes available for the exchange `Binance`: 1m, 5m, 15m",
+        captured.out,
+    )
+
+    args = [
+        "list-timeframes",
+        "--exchange",
+        "binance",
+        "--trading-mode",
+        "spot",
+    ]
+    start_list_timeframes(get_args(args))
+    captured = capsys.readouterr()
+    assert re.match(
+        "Timeframes available for the exchange `Binance`: 1m, 5m, 15m",
+        captured.out,
+    )
+    args = [
+        "list-timeframes",
+        "--exchange",
+        "binance",
+        "--trading-mode",
+        "futures",
+    ]
+    start_list_timeframes(get_args(args))
+    captured = capsys.readouterr()
+    assert re.match(
+        "Timeframes available for the exchange `Binance`: 1m, 15m, 1h",
+        captured.out,
+    )
+
 
 def test_list_markets(mocker, markets_static, capsys):
     api_mock = MagicMock()
-    patch_exchange(mocker, api_mock=api_mock, id="binance", mock_markets=markets_static)
+    patch_exchange(mocker, api_mock=api_mock, exchange="binance", mock_markets=markets_static)
 
     # Test with no --config
     args = [
@@ -286,16 +435,16 @@ def test_list_markets(mocker, markets_static, capsys):
         "LTC/ETH, LTC/USD, NEO/BTC, TKN/BTC, XLTCUSDT, XRP/BTC.\n" in captured.out
     )
 
-    patch_exchange(mocker, api_mock=api_mock, id="binance", mock_markets=markets_static)
+    patch_exchange(mocker, api_mock=api_mock, exchange="binance", mock_markets=markets_static)
     # Test with --exchange
     args = ["list-markets", "--exchange", "binance"]
     pargs = get_args(args)
     pargs["config"] = None
     start_list_markets(pargs, False)
     captured = capsys.readouterr()
-    assert re.match("\nExchange Binance has 12 active markets:\n", captured.out)
+    assert re.search(r".*Exchange Binance has 12 active markets.*", captured.out)
 
-    patch_exchange(mocker, api_mock=api_mock, id="binance", mock_markets=markets_static)
+    patch_exchange(mocker, api_mock=api_mock, exchange="binance", mock_markets=markets_static)
     # Test with --all: all markets
     args = [
         "list-markets",
@@ -491,7 +640,7 @@ def test_list_markets(mocker, markets_static, capsys):
     ]
     start_list_markets(get_args(args), False)
     captured = capsys.readouterr()
-    assert "Exchange Binance has 12 active markets:\n" in captured.out
+    assert "Exchange Binance has 12 active markets" in captured.out
 
     # Test tabular output, no markets found
     args = [
@@ -570,9 +719,13 @@ def test_create_datadir_failed(caplog):
     assert log_has("`create-userdir` requires --userdir to be set.", caplog)
 
 
-def test_create_datadir(caplog, mocker):
-    cud = mocker.patch("freqtrade.commands.deploy_commands.create_userdata_dir", MagicMock())
-    csf = mocker.patch("freqtrade.commands.deploy_commands.copy_sample_files", MagicMock())
+def test_create_datadir(mocker):
+    cud = mocker.patch(
+        "freqtrade.configuration.directory_operations.create_userdata_dir", MagicMock()
+    )
+    csf = mocker.patch(
+        "freqtrade.configuration.directory_operations.copy_sample_files", MagicMock()
+    )
     args = ["create-userdir", "--userdir", "/temp/freqtrade/test"]
     start_create_userdir(get_args(args))
 
@@ -580,41 +733,63 @@ def test_create_datadir(caplog, mocker):
     assert csf.call_count == 1
 
 
-def test_start_new_strategy(mocker, caplog):
-    wt_mock = mocker.patch.object(Path, "write_text", MagicMock())
-    mocker.patch.object(Path, "exists", MagicMock(return_value=False))
+def test_start_new_strategy(caplog, user_dir):
+    strategy_dir = user_dir / "strategies"
+    strategy_dir.mkdir(parents=True, exist_ok=True)
 
+    assert strategy_dir.is_dir()
     args = ["new-strategy", "--strategy", "CoolNewStrategy"]
     start_new_strategy(get_args(args))
+    assert strategy_dir.exists()
+    assert (strategy_dir / "CoolNewStrategy.py").exists()
 
-    assert wt_mock.call_count == 1
-    assert "CoolNewStrategy" in wt_mock.call_args_list[0][0][0]
     assert log_has_re("Writing strategy to .*", caplog)
 
-    mocker.patch("freqtrade.commands.deploy_commands.setup_utils_configuration")
-    mocker.patch.object(Path, "exists", MagicMock(return_value=True))
     with pytest.raises(
         OperationalException, match=r".* already exists. Please choose another Strategy Name\."
     ):
         start_new_strategy(get_args(args))
 
+    args = ["new-strategy", "--strategy", "CoolNewStrategy", "--strategy-path", str(user_dir)]
+    start_new_strategy(get_args(args))
+    assert (user_dir / "CoolNewStrategy.py").exists()
 
-def test_start_new_strategy_no_arg(mocker, caplog):
+    # strategy-path that doesn't exist
+    args = [
+        "new-strategy",
+        "--strategy",
+        "CoolNewStrategy",
+        "--strategy-path",
+        str(user_dir / "nonexistent"),
+    ]
+    start_new_strategy(get_args(args))
+    assert (user_dir / "CoolNewStrategy.py").exists()
+
+    assert log_has_re("Creating strategy directory .*", caplog)
+    assert (user_dir / "nonexistent").is_dir()
+    assert (user_dir / "nonexistent" / "CoolNewStrategy.py").exists()
+
+    shutil.rmtree(str(user_dir))
+
+
+def test_start_new_strategy_no_arg():
     args = [
         "new-strategy",
     ]
-    with pytest.raises(OperationalException, match="`new-strategy` requires --strategy to be set."):
+    with pytest.raises(
+        OperationalException, match=r"`new-strategy` requires --strategy to be set\."
+    ):
         start_new_strategy(get_args(args))
 
 
 def test_start_install_ui(mocker):
-    clean_mock = mocker.patch("freqtrade.commands.deploy_commands.clean_ui_subdir")
+    clean_mock = mocker.patch("freqtrade.commands.deploy_ui.clean_ui_subdir")
     get_url_mock = mocker.patch(
-        "freqtrade.commands.deploy_commands.get_ui_download_url",
+        "freqtrade.commands.deploy_ui.get_ui_download_url",
         return_value=("https://example.com/whatever", "0.0.1"),
     )
-    download_mock = mocker.patch("freqtrade.commands.deploy_commands.download_and_install_ui")
-    mocker.patch("freqtrade.commands.deploy_commands.read_ui_version", return_value=None)
+    download_mock = mocker.patch("freqtrade.commands.deploy_ui.download_and_install_ui")
+    mocker.patch("freqtrade.commands.deploy_ui.read_ui_version", return_value=None)
     args = [
         "install-ui",
     ]
@@ -638,13 +813,13 @@ def test_start_install_ui(mocker):
 
 
 def test_clean_ui_subdir(mocker, tmp_path, caplog):
-    mocker.patch("freqtrade.commands.deploy_commands.Path.is_dir", side_effect=[True, True])
-    mocker.patch("freqtrade.commands.deploy_commands.Path.is_file", side_effect=[False, True])
-    rd_mock = mocker.patch("freqtrade.commands.deploy_commands.Path.rmdir")
-    ul_mock = mocker.patch("freqtrade.commands.deploy_commands.Path.unlink")
+    mocker.patch("freqtrade.commands.deploy_ui.Path.is_dir", side_effect=[True, True])
+    mocker.patch("freqtrade.commands.deploy_ui.Path.is_file", side_effect=[False, True])
+    rd_mock = mocker.patch("freqtrade.commands.deploy_ui.Path.rmdir")
+    ul_mock = mocker.patch("freqtrade.commands.deploy_ui.Path.unlink")
 
     mocker.patch(
-        "freqtrade.commands.deploy_commands.Path.glob",
+        "freqtrade.commands.deploy_ui.Path.glob",
         return_value=[Path("test1"), Path("test2"), Path(".gitkeep")],
     )
     folder = tmp_path / "uitests"
@@ -664,10 +839,10 @@ def test_download_and_install_ui(mocker, tmp_path):
     file_like_object.seek(0)
     requests_mock.content = file_like_object.read()
 
-    mocker.patch("freqtrade.commands.deploy_commands.requests.get", return_value=requests_mock)
+    mocker.patch("freqtrade.commands.deploy_ui.requests.get", return_value=requests_mock)
 
-    mocker.patch("freqtrade.commands.deploy_commands.Path.is_dir", side_effect=[True, False])
-    wb_mock = mocker.patch("freqtrade.commands.deploy_commands.Path.write_bytes")
+    mocker.patch("freqtrade.commands.deploy_ui.Path.is_dir", side_effect=[True, False])
+    wb_mock = mocker.patch("freqtrade.commands.deploy_ui.Path.write_bytes")
 
     folder = tmp_path / "uitests_dl"
     folder.mkdir(exist_ok=True)
@@ -681,20 +856,56 @@ def test_download_and_install_ui(mocker, tmp_path):
     assert read_ui_version(folder) == "22"
 
 
+@pytest.mark.parametrize("dangerous_path", ["../../dangerous.txt", "/etc/passwd", "../foo"])
+def test_download_and_install_ui_dangerous_paths(mocker, tmp_path, dangerous_path):
+    requests_mock = MagicMock()
+    file_like_object = BytesIO()
+    with ZipFile(file_like_object, mode="w") as zipfile:
+        zipfile.writestr(dangerous_path, "content")
+    file_like_object.seek(0)
+    requests_mock.content = file_like_object.read()
+
+    mocker.patch("freqtrade.commands.deploy_ui.requests.get", return_value=requests_mock)
+
+    folder = tmp_path / "uitests_dl_dangerous"
+    folder.mkdir(exist_ok=True)
+
+    with pytest.raises(OperationalException, match="Dangerous path in zipfile"):
+        download_and_install_ui(folder, "http://whatever.xxx/download/file.zip", "22")
+
+
 def test_get_ui_download_url(mocker):
     response = MagicMock()
-    response.json = MagicMock(
-        side_effect=[
-            [{"assets_url": "http://whatever.json", "name": "0.0.1"}],
-            [{"browser_download_url": "http://download.zip"}],
-        ]
-    )
-    get_mock = mocker.patch(
-        "freqtrade.commands.deploy_commands.requests.get", return_value=response
-    )
-    x, last_version = get_ui_download_url()
+    responses = [
+        [
+            {
+                # Pre-release is ignored
+                "assets_url": "http://whatever.json",
+                "name": "0.0.2",
+                "created_at": "2024-02-01T00:00:00Z",
+                "prerelease": True,
+            },
+            {
+                "assets_url": "http://whatever.json",
+                "name": "0.0.1",
+                "created_at": "2024-01-01T00:00:00Z",
+                "prerelease": False,
+            },
+        ],
+        [{"browser_download_url": "http://download.zip"}],
+    ]
+    response.json = MagicMock(side_effect=responses)
+    get_mock = mocker.patch("freqtrade.commands.deploy_ui.requests.get", return_value=response)
+    x, last_version = get_ui_download_url(None, False)
     assert get_mock.call_count == 2
     assert last_version == "0.0.1"
+    assert x == "http://download.zip"
+
+    response.json = MagicMock(side_effect=responses)
+    get_mock.reset_mock()
+    x, last_version = get_ui_download_url(None, True)
+    assert get_mock.call_count == 2
+    assert last_version == "0.0.2"
     assert x == "http://download.zip"
 
 
@@ -705,36 +916,38 @@ def test_get_ui_download_url_direct(mocker):
             {
                 "assets_url": "http://whatever.json",
                 "name": "0.0.2",
+                "created_at": "2024-02-01T00:00:00Z",
+                "prerelease": False,
                 "assets": [{"browser_download_url": "http://download22.zip"}],
             },
             {
                 "assets_url": "http://whatever.json",
                 "name": "0.0.1",
+                "created_at": "2024-01-01T00:00:00Z",
+                "prerelease": False,
                 "assets": [{"browser_download_url": "http://download1.zip"}],
             },
         ]
     )
-    get_mock = mocker.patch(
-        "freqtrade.commands.deploy_commands.requests.get", return_value=response
-    )
-    x, last_version = get_ui_download_url()
+    get_mock = mocker.patch("freqtrade.commands.deploy_ui.requests.get", return_value=response)
+    x, last_version = get_ui_download_url(None, False)
     assert get_mock.call_count == 1
     assert last_version == "0.0.2"
     assert x == "http://download22.zip"
     get_mock.reset_mock()
     response.json.reset_mock()
 
-    x, last_version = get_ui_download_url("0.0.1")
+    x, last_version = get_ui_download_url("0.0.1", False)
     assert last_version == "0.0.1"
     assert x == "http://download1.zip"
 
-    with pytest.raises(ValueError, match="UI-Version not found."):
-        x, last_version = get_ui_download_url("0.0.3")
+    with pytest.raises(OperationalException, match=r"UI-Version not found\."):
+        x, last_version = get_ui_download_url("0.0.3", False)
 
 
 def test_download_data_keyboardInterrupt(mocker, markets):
     dl_mock = mocker.patch(
-        "freqtrade.commands.data_commands.download_data_main",
+        "freqtrade.data.history.download_data_main",
         MagicMock(side_effect=KeyboardInterrupt),
     )
     patch_exchange(mocker)
@@ -756,7 +969,13 @@ def test_download_data_keyboardInterrupt(mocker, markets):
     assert dl_mock.call_count == 1
 
 
-def test_download_data_timerange(mocker, markets):
+@pytest.mark.parametrize("time", ["00:00", "00:03", "00:30", "23:56"])
+@pytest.mark.parametrize(
+    "tzoffset",
+    ["00:00", "+01:00", "-01:00", "+05:00", "-05:00"],
+)
+def test_download_data_timerange(mocker, markets, time_machine, time, tzoffset):
+    time_machine.move_to(f"2024-11-01 {time}:00 {tzoffset}")
     dl_mock = mocker.patch(
         "freqtrade.data.history.history_utils.refresh_backtest_ohlcv_data",
         MagicMock(return_value=["ETH/BTC", "XRP/BTC"]),
@@ -796,8 +1015,9 @@ def test_download_data_timerange(mocker, markets):
     start_download_data(pargs)
     assert dl_mock.call_count == 1
     # 20days ago
-    days_ago = dt_floor_day(dt_now() - timedelta(days=20)).timestamp()
-    assert dl_mock.call_args_list[0][1]["timerange"].startts == days_ago
+    days_ago = datetime.now() - timedelta(days=20)
+    days_ago = dt_utc(days_ago.year, days_ago.month, days_ago.day)
+    assert dl_mock.call_args_list[0][1]["timerange"].startts == days_ago.timestamp()
 
     dl_mock.reset_mock()
     args = [
@@ -816,28 +1036,6 @@ def test_download_data_timerange(mocker, markets):
     assert dl_mock.call_count == 1
 
     assert dl_mock.call_args_list[0][1]["timerange"].startts == int(dt_utc(2020, 1, 1).timestamp())
-
-
-def test_download_data_no_markets(mocker, caplog):
-    dl_mock = mocker.patch(
-        "freqtrade.data.history.history_utils.refresh_backtest_ohlcv_data",
-        MagicMock(return_value=["ETH/BTC", "XRP/BTC"]),
-    )
-    patch_exchange(mocker, id="binance")
-    mocker.patch(f"{EXMS}.get_markets", return_value={})
-    args = [
-        "download-data",
-        "--exchange",
-        "binance",
-        "--pairs",
-        "ETH/BTC",
-        "XRP/BTC",
-        "--days",
-        "20",
-    ]
-    start_download_data(get_args(args))
-    assert dl_mock.call_args[1]["timerange"].starttype == "date"
-    assert log_has("Pairs [ETH/BTC,XRP/BTC] not available on exchange Binance.", caplog)
 
 
 def test_download_data_no_exchange(mocker):
@@ -889,7 +1087,7 @@ def test_download_data_all_pairs(mocker, markets):
     pargs = get_args(args)
     pargs["config"] = None
     start_download_data(pargs)
-    expected = set(["BTC/USDT", "ETH/USDT", "XRP/USDT", "NEO/USDT", "TKN/USDT"])
+    expected = {"BTC/USDT", "ETH/USDT", "XRP/USDT", "NEO/USDT", "TKN/USDT"}
     assert set(dl_mock.call_args_list[0][1]["pairs"]) == expected
     assert dl_mock.call_count == 1
 
@@ -905,7 +1103,7 @@ def test_download_data_all_pairs(mocker, markets):
     pargs = get_args(args)
     pargs["config"] = None
     start_download_data(pargs)
-    expected = set(["BTC/USDT", "ETH/USDT", "LTC/USDT", "XRP/USDT", "NEO/USDT", "TKN/USDT"])
+    expected = {"BTC/USDT", "ETH/USDT", "LTC/USDT", "XRP/USDT", "NEO/USDT", "TKN/USDT"}
     assert set(dl_mock.call_args_list[0][1]["pairs"]) == expected
 
 
@@ -918,7 +1116,7 @@ def test_download_data_trades(mocker):
         "freqtrade.data.history.history_utils.convert_trades_to_ohlcv", MagicMock(return_value=[])
     )
     patch_exchange(mocker)
-    mocker.patch(f"{EXMS}.get_markets", return_value={})
+    mocker.patch(f"{EXMS}.get_markets", return_value={"ETH/BTC": {}, "XRP/BTC": {}})
     args = [
         "download-data",
         "--exchange",
@@ -952,8 +1150,8 @@ def test_download_data_trades(mocker):
 
 
 def test_download_data_data_invalid(mocker):
-    patch_exchange(mocker, id="kraken")
-    mocker.patch(f"{EXMS}.get_markets", return_value={})
+    patch_exchange(mocker, exchange="kraken")
+    mocker.patch(f"{EXMS}.get_markets", return_value={"ETH/BTC": {}, "XRP/BTC": {}})
     args = [
         "download-data",
         "--exchange",
@@ -972,7 +1170,7 @@ def test_download_data_data_invalid(mocker):
 
 def test_start_convert_trades(mocker):
     convert_mock = mocker.patch(
-        "freqtrade.commands.data_commands.convert_trades_to_ohlcv", MagicMock(return_value=[])
+        "freqtrade.data.converter.convert_trades_to_ohlcv", MagicMock(return_value=[])
     )
     patch_exchange(mocker)
     mocker.patch(f"{EXMS}.get_markets")
@@ -1053,6 +1251,28 @@ def test_start_list_strategies(capsys):
     assert "StrategyTestV2" in captured.out
     assert "TestStrategyNoImplements" in captured.out
     assert str(Path("broken_strats/broken_futures_strategies.py")) in captured.out
+
+
+def test_start_list_hyperopt_loss_functions(capsys):
+    args = ["list-hyperoptloss", "-1"]
+    pargs = get_args(args)
+    pargs["config"] = None
+    start_list_hyperopt_loss_functions(pargs)
+    captured = capsys.readouterr()
+    assert "CalmarHyperOptLoss" in captured.out
+    assert "MaxDrawDownHyperOptLoss" in captured.out
+    assert "SortinoHyperOptLossDaily" in captured.out
+    assert "<builtin>/hyperopt_loss_sortino_daily.py" not in captured.out
+
+    args = ["list-hyperoptloss"]
+    pargs = get_args(args)
+    pargs["config"] = None
+    start_list_hyperopt_loss_functions(pargs)
+    captured = capsys.readouterr()
+    assert "CalmarHyperOptLoss" in captured.out
+    assert "MaxDrawDownHyperOptLoss" in captured.out
+    assert "SortinoHyperOptLossDaily" in captured.out
+    assert "<builtin>/hyperopt_loss_sortino_daily.py" in captured.out
 
 
 def test_start_list_freqAI_models(capsys):
@@ -1235,10 +1455,10 @@ def test_hyperopt_list(mocker, capsys, caplog, tmp_path):
             " 2/12",
             " 10/12",
             "Best result:",
-            "Buy hyperspace params",
-            "Sell hyperspace params",
-            "ROI table",
-            "Stoploss",
+            "Buy parameters",
+            "Sell parameters",
+            "ROI parameters",
+            "Stoploss parameters",
         ]
     )
     assert all(
@@ -1503,8 +1723,8 @@ def test_hyperopt_list(mocker, capsys, caplog, tmp_path):
     assert csv_file.is_file()
     line = csv_file.read_text()
     assert (
-        'Best,1,2,-1.25%,-1.2222,-0.00125625,,-2.51,"3,930.0 m",0.43662' in line
-        or "Best,1,2,-1.25%,-1.2222,-0.00125625,,-2.51,2 days 17:30:00,2,0,0.43662" in line
+        'Best,1,2,-1.25%,-1.2222,-0.00125625,BTC,-2.51,"2 days, 17:30:00",2,0,-0.00125625,23.00%,'
+        "0.43662" in line
     )
     csv_file.unlink()
 
@@ -1522,7 +1742,7 @@ def test_hyperopt_show(mocker, capsys):
     mocker.patch(
         "freqtrade.optimize.hyperopt_tools.HyperoptTools._read_results", side_effect=fake_iterator
     )
-    mocker.patch("freqtrade.commands.hyperopt_commands.show_backtest_result")
+    mocker.patch("freqtrade.optimize.optimize_reports.show_backtest_result")
 
     args = [
         "hyperopt-show",
@@ -1565,7 +1785,7 @@ def test_hyperopt_show(mocker, capsys):
     pargs = get_args(args)
     pargs["config"] = None
     with pytest.raises(
-        OperationalException, match="The index of the epoch to show should be greater than -4."
+        OperationalException, match=r"The index of the epoch to show should be greater than -4\."
     ):
         start_hyperopt_show(pargs)
 
@@ -1573,14 +1793,14 @@ def test_hyperopt_show(mocker, capsys):
     pargs = get_args(args)
     pargs["config"] = None
     with pytest.raises(
-        OperationalException, match="The index of the epoch to show should be less than 4."
+        OperationalException, match=r"The index of the epoch to show should be less than 4\."
     ):
         start_hyperopt_show(pargs)
 
 
 def test_convert_data(mocker, testdatadir):
-    ohlcv_mock = mocker.patch("freqtrade.commands.data_commands.convert_ohlcv_format")
-    trades_mock = mocker.patch("freqtrade.commands.data_commands.convert_trades_format")
+    ohlcv_mock = mocker.patch("freqtrade.data.converter.convert_ohlcv_format")
+    trades_mock = mocker.patch("freqtrade.data.converter.convert_trades_format")
     args = [
         "convert-data",
         "--format-from",
@@ -1601,8 +1821,8 @@ def test_convert_data(mocker, testdatadir):
 
 
 def test_convert_data_trades(mocker, testdatadir):
-    ohlcv_mock = mocker.patch("freqtrade.commands.data_commands.convert_ohlcv_format")
-    trades_mock = mocker.patch("freqtrade.commands.data_commands.convert_trades_format")
+    ohlcv_mock = mocker.patch("freqtrade.data.converter.convert_ohlcv_format")
+    trades_mock = mocker.patch("freqtrade.data.converter.convert_trades_format")
     args = [
         "convert-trade-data",
         "--format-from",
@@ -1632,9 +1852,9 @@ def test_start_list_data(testdatadir, capsys):
     pargs["config"] = None
     start_list_data(pargs)
     captured = capsys.readouterr()
-    assert "Found 16 pair / timeframe combinations." in captured.out
-    assert "\n|         Pair |       Timeframe |   Type |\n" in captured.out
-    assert "\n| UNITTEST/BTC | 1m, 5m, 8m, 30m |   spot |\n" in captured.out
+    assert "Found 18 pair / timeframe combinations." in captured.out
+    assert re.search(r".*Pair.*Timeframe.*Type.*\n", captured.out)
+    assert re.search(r"\n.* UNITTEST/BTC .* 1m, 5m, 8m, 30m .* spot |\n", captured.out)
 
     args = [
         "list-data",
@@ -1650,9 +1870,9 @@ def test_start_list_data(testdatadir, capsys):
     start_list_data(pargs)
     captured = capsys.readouterr()
     assert "Found 2 pair / timeframe combinations." in captured.out
-    assert "\n|    Pair |   Timeframe |   Type |\n" in captured.out
+    assert re.search(r".*Pair.*Timeframe.*Type.*\n", captured.out)
     assert "UNITTEST/BTC" not in captured.out
-    assert "\n| XRP/ETH |      1m, 5m |   spot |\n" in captured.out
+    assert re.search(r"\n.* XRP/ETH .* 1m, 5m .* spot |\n", captured.out)
 
     args = [
         "list-data",
@@ -1667,9 +1887,11 @@ def test_start_list_data(testdatadir, capsys):
     captured = capsys.readouterr()
 
     assert "Found 6 pair / timeframe combinations." in captured.out
-    assert "\n|               Pair |   Timeframe |         Type |\n" in captured.out
-    assert "\n|      XRP/USDT:USDT |      5m, 1h |      futures |\n" in captured.out
-    assert "\n|      XRP/USDT:USDT |      1h, 8h |         mark |\n" in captured.out
+    assert re.search(r".*Pair.*Timeframe.*Type.*\n", captured.out)
+    assert re.search(r"\n.* XRP/USDT:USDT .* 5m, 1h .* futures |\n", captured.out)
+    assert re.search(r"\n.* XRP/USDT:USDT .* 1h.* mark |\n", captured.out)
+    assert re.search(r"\n.* XRP/USDT:USDT .* 1h.* funding_rate |\n", captured.out)
+    assert re.search(r"\n.* UNITTEST/USDT:USDT .* 1h.* funding_rate |\n", captured.out)
 
     args = [
         "list-data",
@@ -1684,15 +1906,114 @@ def test_start_list_data(testdatadir, capsys):
     start_list_data(pargs)
     captured = capsys.readouterr()
     assert "Found 2 pair / timeframe combinations." in captured.out
-    assert (
-        "\n|    Pair |   Timeframe |   Type "
-        "|                From |                  To |   Candles |\n"
-    ) in captured.out
+    assert re.search(r".*Pair.*Timeframe.*Type.*From .* To .* Candles .*\n", captured.out)
     assert "UNITTEST/BTC" not in captured.out
-    assert (
-        "\n| XRP/ETH |          1m |   spot | "
-        "2019-10-11 00:00:00 | 2019-10-13 11:19:00 |      2469 |\n"
-    ) in captured.out
+    assert re.search(
+        r"\n.* XRP/USDT .* 1m .* spot .* 2019-10-11 00:00:00 .* 2019-10-13 11:19:00 .* 2469 |\n",
+        captured.out,
+    )
+
+    # Test with regex
+    args = [
+        "list-data",
+        "--pairs",
+        "XMR/.*",
+        "--datadir",
+        str(testdatadir),
+        "--show-timerange",
+    ]
+    pargs = get_args(args)
+    pargs["config"] = None
+    start_list_data(pargs)
+    captured = capsys.readouterr()
+    assert "Found 1 pair / timeframe combinations." in captured.out
+    assert re.search(r".*Pair.*Timeframe.*Type.*From .* To .* Candles .*\n", captured.out)
+    assert "UNITTEST/BTC" not in captured.out
+    assert re.search(
+        r"\n.* XMR/USDT .* 5m .* spot .* 2019-10-11 00:00:00 .* 2019-10-13 11:19:00 .* 2469 |\n",
+        captured.out,
+    )
+
+
+def test_start_list_trades_data(testdatadir, capsys):
+    args = [
+        "list-data",
+        "--datadir",
+        str(testdatadir),
+        "--trades",
+    ]
+    pargs = get_args(args)
+    pargs["config"] = None
+    start_list_data(pargs)
+    captured = capsys.readouterr()
+    assert "Found trades data for 1 pair." in captured.out
+    assert re.search(r".*Pair.*Type.*\n", captured.out)
+    assert re.search(r"\n.* XRP/ETH .* spot |\n", captured.out)
+
+    args = [
+        "list-data",
+        "--datadir",
+        str(testdatadir),
+        "--trades",
+        "--show-timerange",
+    ]
+    pargs = get_args(args)
+    pargs["config"] = None
+    start_list_data(pargs)
+    captured = capsys.readouterr()
+    assert "Found trades data for 1 pair." in captured.out
+    assert re.search(r".*Pair.*Type.*From.*To.*Trades.*\n", captured.out)
+    assert re.search(
+        r"\n.* XRP/ETH .* spot .* 2019-10-11 00:00:01 .* 2019-10-13 11:19:28 .* 12477 .*|\n",
+        captured.out,
+    )
+
+    args = [
+        "list-data",
+        "--datadir",
+        str(testdatadir),
+        "--trades",
+        "--pairs",
+        "XRP/ETH",
+    ]
+    pargs = get_args(args)
+    pargs["config"] = None
+    start_list_data(pargs)
+    captured = capsys.readouterr()
+    assert "Found trades data for 1 pair." in captured.out
+    assert re.search(r".*Pair.*Type.*\n", captured.out)
+    assert re.search(
+        r"\n.* XRP/ETH .* spot .* 2019-10-11 00:00:01 .* 2019-10-13 11:19:28 .* 12477 .*|\n",
+        captured.out,
+    )
+
+    args = [
+        "list-data",
+        "--datadir",
+        str(testdatadir),
+        "--trades",
+        "--pairs",
+        "NO/PAIR",
+    ]
+    pargs = get_args(args)
+    pargs["config"] = None
+    start_list_data(pargs)
+    captured = capsys.readouterr()
+    assert "Found trades data for 0 pairs." in captured.out
+
+    args = [
+        "list-data",
+        "--datadir",
+        str(testdatadir),
+        "--trades",
+        "--trading-mode",
+        "futures",
+    ]
+    pargs = get_args(args)
+    pargs["config"] = None
+    start_list_data(pargs)
+    captured = capsys.readouterr()
+    assert "Found trades data for 0 pairs." in captured.out
 
 
 @pytest.mark.usefixtures("init_persistence")
@@ -1732,8 +2053,10 @@ def test_backtesting_show(mocker, testdatadir, capsys):
     sbr = mocker.patch("freqtrade.optimize.optimize_reports.show_backtest_results")
     args = [
         "backtesting-show",
+        "--export-directory",
+        f"{testdatadir / 'backtest_results'}",
         "--export-filename",
-        f"{testdatadir / 'backtest_results/backtest-result.json'}",
+        "backtest-result.json",
         "--show-pair-list",
     ]
     pargs = get_args(args)
@@ -1742,6 +2065,75 @@ def test_backtesting_show(mocker, testdatadir, capsys):
     assert sbr.call_count == 1
     out, _err = capsys.readouterr()
     assert "Pairs for Strategy" in out
+
+
+def test_backtesting_show_params(mocker, tmp_path, user_dir, capsys, caplog):
+    from freqtrade.optimize.optimize_reports import store_backtest_results
+
+    mocker.patch("freqtrade.optimize.optimize_reports.show_backtest_results")
+    strategy_dir = user_dir / "strategies"
+    strategy_dir.mkdir(parents=True)
+    strategy_file = strategy_dir / "strategy_test_v3.py"
+    shutil.copy(
+        Path(__file__).parent.parent / "strategy" / "strats" / "strategy_test_v3.py", strategy_file
+    )
+    params_file = strategy_file.with_suffix(".json")
+
+    store_backtest_results(
+        {"exportdirectory": tmp_path, "original_config": {}},
+        {"metadata": {}, "strategy": {"StrategyTestV3": {}}, "strategy_comparison": []},
+        "2024_01_01_15_05_25",
+        strategy_files={"StrategyTestV3": str(strategy_file)},
+        strategy_params={"StrategyTestV3": {"buy": {"buy_rsi": 21}}},
+    )
+
+    args = ["backtesting-show", "--export-directory", str(tmp_path)]
+    pargs = get_args(args)
+    pargs["config"] = None
+    start_backtesting_show(pargs)
+
+    out, _err = capsys.readouterr()
+    # Parameters are only shown when asked for
+    assert "STRATEGY PARAMETERS FOR" not in out
+
+    pargs = get_args([*args, "--show-params"])
+    pargs["config"] = None
+    start_backtesting_show(pargs)
+
+    out, _err = capsys.readouterr()
+    assert "STRATEGY PARAMETERS FOR" in out
+    assert "buy_rsi" in out
+    # and only written to disk when asked for
+    assert not params_file.exists()
+
+    pargs = get_args([*args, "--export-params"])
+    pargs["config"] = None
+    start_backtesting_show(pargs)
+
+    exported = json.loads(params_file.read_text())
+    assert exported["strategy_name"] == "StrategyTestV3"
+    assert exported["params"] == {"buy": {"buy_rsi": 21}}
+    assert exported["ft_stratparam_v"] == 1
+
+    # A result without stored parameters says so, instead of showing nothing
+    params_file.unlink()
+    no_params_dir = tmp_path / "no_params"
+    no_params_dir.mkdir()
+    store_backtest_results(
+        {"exportdirectory": no_params_dir, "original_config": {}},
+        {"metadata": {}, "strategy": {"StrategyTestV3": {}}, "strategy_comparison": []},
+        "2024_01_01_15_05_25",
+        strategy_files={"StrategyTestV3": str(strategy_file)},
+    )
+    pargs = get_args(
+        ["backtesting-show", "--export-directory", str(no_params_dir), "--show-params"]
+    )
+    pargs["config"] = None
+    start_backtesting_show(pargs)
+
+    out, _err = capsys.readouterr()
+    assert "STRATEGY PARAMETERS FOR" not in out
+    assert log_has("No parameters stored for StrategyTestV3.", caplog)
 
 
 def test_start_convert_db(fee, tmp_path):
@@ -1788,7 +2180,7 @@ def test_start_strategy_updater(mocker, tmp_path):
     pargs["config"] = None
     start_strategy_update(pargs)
     # Number of strategies in the test directory
-    assert sc_mock.call_count == 12
+    assert sc_mock.call_count == 14
 
     sc_mock.reset_mock()
     args = [
@@ -1836,3 +2228,17 @@ def test_start_show_config(capsys, caplog):
     assert '"max_open_trades":' in captured.out
     assert '"secret": "REDACTED"' not in captured.out
     assert log_has_re(r"Sensitive information will be shown in the upcoming output.*", caplog)
+
+
+def test_start_edge():
+    args = [
+        "edge",
+        "--config",
+        "tests/testdata/testconfigs/main_test_config.json",
+    ]
+
+    pargs = get_args(args)
+    with pytest.raises(
+        OperationalException, match=r"The Edge module has been deprecated in 2023\.9"
+    ):
+        start_edge(pargs)

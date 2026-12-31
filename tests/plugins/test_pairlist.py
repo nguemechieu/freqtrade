@@ -18,7 +18,7 @@ from freqtrade.persistence import LocalTrade, Trade
 from freqtrade.plugins.pairlist.pairlist_helpers import dynamic_expand_pairlist, expand_pairlist
 from freqtrade.plugins.pairlistmanager import PairListManager
 from freqtrade.resolvers import PairListResolver
-from freqtrade.util.datetime_helpers import dt_now
+from freqtrade.util import dt_floor_day, dt_now, dt_ts, dt_utc
 from tests.conftest import (
     EXMS,
     create_mock_trades_usdt,
@@ -31,13 +31,16 @@ from tests.conftest import (
 )
 
 
-# Exclude RemotePairList from tests.
-# It has a mandatory parameter, and requires special handling, which happens in test_remotepairlist.
-TESTABLE_PAIRLISTS = [p for p in AVAILABLE_PAIRLISTS if p not in ["RemotePairList"]]
+# Exclude RemotePairList and PairInformationFilter from tests.
+# They have mandatory parameters, and require special handling, which happens in explicit tests.
+TESTABLE_PAIRLISTS = [
+    p for p in AVAILABLE_PAIRLISTS if p not in ["RemotePairList", "PairInformationFilter"]
+]
 
 
 @pytest.fixture(scope="function")
 def whitelist_conf(default_conf):
+    default_conf["runmode"] = "dry_run"
     default_conf["stake_currency"] = "BTC"
     default_conf["exchange"]["pair_whitelist"] = [
         "ETH/BTC",
@@ -68,6 +71,7 @@ def whitelist_conf(default_conf):
 
 @pytest.fixture(scope="function")
 def whitelist_conf_2(default_conf):
+    default_conf["runmode"] = "dry_run"
     default_conf["stake_currency"] = "BTC"
     default_conf["exchange"]["pair_whitelist"] = [
         "ETH/BTC",
@@ -92,8 +96,18 @@ def whitelist_conf_2(default_conf):
     return default_conf
 
 
+def as_daily_candles(candles: pd.DataFrame) -> pd.DataFrame:
+    """Re-date candles as completed daily candles, the last one ending today (UTC)"""
+    candles = candles.copy().reset_index(drop=True)
+    candles["date"] = pd.date_range(
+        end=dt_floor_day(dt_now()) - timedelta(days=1), periods=len(candles), freq="1D"
+    )
+    return candles
+
+
 @pytest.fixture(scope="function")
 def whitelist_conf_agefilter(default_conf):
+    default_conf["runmode"] = "dry_run"
     default_conf["stake_currency"] = "BTC"
     default_conf["exchange"]["pair_whitelist"] = [
         "ETH/BTC",
@@ -114,6 +128,16 @@ def whitelist_conf_agefilter(default_conf):
             "refresh_period": -1,
         },
         {"method": "AgeFilter", "min_days_listed": 2, "max_days_listed": 100},
+    ]
+    return default_conf
+
+
+@pytest.fixture
+def agefilter_config(default_conf):
+    default_conf["exchange"]["pair_whitelist"] = ["ETH/BTC"]
+    default_conf["pairlists"] = [
+        {"method": "StaticPairList"},
+        {"method": "AgeFilter", "min_days_listed": 2, "max_days_listed": 3},
     ]
     return default_conf
 
@@ -278,7 +302,7 @@ def test_remove_logs_for_pairs_already_in_blacklist(mocker, markets, static_pl_c
 
     for _ in range(3):
         new_whitelist = freqtrade.pairlists.verify_blacklist(
-            whitelist + ["BLK/BTC"], logger.warning
+            [*whitelist, "BLK/BTC"], logger.warning
         )
         # Ensure that the pair is removed from the white list, and properly logged.
         assert set(whitelist) == set(new_whitelist)
@@ -305,7 +329,7 @@ def test_refresh_pairlist_dynamic(mocker, shitcoinmarkets, tickers, whitelist_co
     whitelist_conf["pairlists"] = [{"method": "VolumePairList"}]
     with pytest.raises(
         OperationalException,
-        match=r"`number_assets` not specified. Please check your configuration "
+        match=r"^VolumePairList: `number_assets` not specified\. Please check your configuration "
         r'for "pairlist.config.number_assets"',
     ):
         PairListManager(freqtrade.exchange, whitelist_conf, MagicMock())
@@ -772,17 +796,23 @@ def test_VolumePairList_whitelist_gen(
     base_currency,
     whitelist_result,
     caplog,
+    time_machine,
 ) -> None:
+    time_machine.move_to("2021-09-01 05:00:00 +00:00", tick=False)
+    whitelist_conf["runmode"] = "util_exchange"
     whitelist_conf["pairlists"] = pairlists
     whitelist_conf["stake_currency"] = base_currency
 
+    ohlcv_history = as_daily_candles(ohlcv_history)
     ohlcv_history_high_vola = ohlcv_history.copy()
     ohlcv_history_high_vola.loc[ohlcv_history_high_vola.index == 1, "close"] = 0.00090
 
     ohlcv_data = {
         ("ETH/BTC", "1d", CandleType.SPOT): ohlcv_history,
         ("TKN/BTC", "1d", CandleType.SPOT): ohlcv_history,
-        ("LTC/BTC", "1d", CandleType.SPOT): pd.concat([ohlcv_history, ohlcv_history]),
+        ("LTC/BTC", "1d", CandleType.SPOT): as_daily_candles(
+            pd.concat([ohlcv_history, ohlcv_history])
+        ),
         ("XRP/BTC", "1d", CandleType.SPOT): ohlcv_history,
         ("HOT/BTC", "1d", CandleType.SPOT): ohlcv_history_high_vola,
     }
@@ -838,8 +868,7 @@ def test_VolumePairList_whitelist_gen(
                 and len(ohlcv_history) > pairlist["max_days_listed"]
             ):
                 assert log_has_re(
-                    r"^Removed .* from whitelist, because age .* is less than "
-                    r".* day.* or more than .* day",
+                    r"^Removed .* from whitelist, because it has been listed for more than .* day",
                     caplog,
                 )
             if pairlist["method"] == "PrecisionFilter" and whitelist_result:
@@ -925,7 +954,7 @@ def test_VolumePairList_whitelist_gen(
             "binance",
             "lookback_period_negative",
         ),  # OperationalException expected
-        # lookback range exceedes exchange limit
+        # lookback range exceeds exchange limit
         (
             [
                 {
@@ -1058,8 +1087,8 @@ def test_VolumePairList_range(
     if volumefilter_result == "default_refresh_too_short":
         with pytest.raises(
             OperationalException,
-            match=r"Refresh period of [0-9]+ seconds is smaller than one timeframe "
-            r"of [0-9]+.*\. Please adjust refresh_period to at least [0-9]+ "
+            match=r"^VolumePairList: Refresh period of [0-9]+ seconds is smaller than one "
+            r"timeframe of [0-9]+.*\. Please adjust refresh_period to at least [0-9]+ "
             r"and restart the bot\.",
         ):
             freqtrade = get_patched_freqtradebot(mocker, whitelist_conf)
@@ -1073,13 +1102,13 @@ def test_VolumePairList_range(
             freqtrade = get_patched_freqtradebot(mocker, whitelist_conf)
     elif volumefilter_result == "lookback_period_negative":
         with pytest.raises(
-            OperationalException, match=r"VolumeFilter requires lookback_period to be >= 0"
+            OperationalException, match=r"VolumePairList requires lookback_period to be >= 0"
         ):
             freqtrade = get_patched_freqtradebot(mocker, whitelist_conf)
     elif volumefilter_result == "lookback_exceeds_exchange_request_size":
         with pytest.raises(
             OperationalException,
-            match=r"VolumeFilter requires lookback_period to not exceed "
+            match=r"VolumePairList requires lookback_period to not exceed "
             r"exchange max request size \([0-9]+\)",
         ):
             freqtrade = get_patched_freqtradebot(mocker, whitelist_conf)
@@ -1090,11 +1119,10 @@ def test_VolumePairList_range(
         )
         start_dt = dt_now()
         time_machine.move_to(start_dt)
-        # remove ohlcv when looback_timeframe != 1d
+        # remove ohlcv when lookback_timeframe != 1d
         # to enforce fallback to ticker data
-        if "lookback_timeframe" in pairlists[0]:
-            if pairlists[0]["lookback_timeframe"] != "1d":
-                ohlcv_data = {}
+        if "lookback_timeframe" in pairlists[0] and pairlists[0]["lookback_timeframe"] != "1d":
+            ohlcv_data = {}
 
         ohclv_mock = mocker.patch(f"{EXMS}.refresh_latest_ohlcv", return_value=ohlcv_data)
 
@@ -1118,6 +1146,75 @@ def test_VolumePairList_range(
         assert ohclv_mock.call_count == 1
         whitelist = freqtrade.pairlists.whitelist
         assert whitelist == volumefilter_result
+
+
+@pytest.mark.parametrize(
+    "exchange_name,expected_whitelist",
+    [
+        # Candle volume in base currency - contractSize is ignored
+        ("okx", ["ETH/USDT:USDT", "ADA/USDT:USDT"]),
+        # Candle volume in contracts - contractSize is applied
+        ("gate", ["ADA/USDT:USDT", "ETH/USDT:USDT"]),
+    ],
+    # Relies on ohlcv_volume_in_contracts being set.
+)
+def test_VolumePairList_range_contract_size(
+    mocker,
+    default_conf_usdt,
+    ohlcv_history,
+    exchange_name,
+    expected_whitelist,
+) -> None:
+    default_conf_usdt["trading_mode"] = "futures"
+    default_conf_usdt["margin_mode"] = "isolated"
+    default_conf_usdt["pairlists"] = [
+        {
+            "method": "VolumePairList",
+            "number_assets": 2,
+            "sort_key": "quoteVolume",
+            "lookback_days": 1,
+            "refresh_period": 86400,
+        }
+    ]
+
+    pair_small_contract = "ETH/USDT:USDT"
+    pair_large_contract = "ADA/USDT:USDT"
+
+    df_small_contract = ohlcv_history.copy()
+    df_small_contract["volume"] = 10.0
+    df_small_contract["open"] = 100.0
+    df_small_contract["high"] = 100.0
+    df_small_contract["low"] = 100.0
+    df_small_contract["close"] = 100.0
+
+    df_large_contract = ohlcv_history.copy()
+    df_large_contract["volume"] = 500.0
+    df_large_contract["open"] = 1.0
+    df_large_contract["high"] = 1.0
+    df_large_contract["low"] = 1.0
+    df_large_contract["close"] = 1.0
+
+    ohlcv_data = {
+        (pair_small_contract, "1d", CandleType.FUTURES): df_small_contract,
+        (pair_large_contract, "1d", CandleType.FUTURES): df_large_contract,
+    }
+
+    default_conf_usdt["exchange"]["pair_whitelist"] = [
+        pair_small_contract,
+        pair_large_contract,
+    ]
+
+    mocker.patch(f"{EXMS}.exchange_has", MagicMock(return_value=True))
+    mocker.patch(f"{EXMS}.refresh_ohlcv_with_cache", MagicMock(return_value=ohlcv_data))
+
+    exchange = get_patched_exchange(mocker, default_conf_usdt, exchange=exchange_name)
+    exchange.markets[pair_small_contract]["contractSize"] = "0.01"
+    exchange.markets[pair_large_contract]["contractSize"] = "1000.0"
+
+    pm = PairListManager(exchange, default_conf_usdt)
+    pm.refresh_pairlist()
+
+    assert pm.whitelist == expected_whitelist
 
 
 def test_PrecisionFilter_error(mocker, whitelist_conf) -> None:
@@ -1144,16 +1241,36 @@ def test_PerformanceFilter_error(mocker, whitelist_conf, caplog) -> None:
     assert log_has("PerformanceFilter is not available in this mode.", caplog)
 
 
-def test_VolatilityFilter_error(mocker, whitelist_conf) -> None:
-    volatility_filter = {"method": "VolatilityFilter", "lookback_days": -1}
+def test_VolatilityFilter_error(mocker, whitelist_conf, caplog) -> None:
+    volatility_filter = {"method": "VolatilityFilter"}
     whitelist_conf["pairlists"] = [{"method": "StaticPairList"}, volatility_filter]
 
     mocker.patch(f"{EXMS}.exchange_has", MagicMock(return_value=True))
     exchange_mock = MagicMock()
     exchange_mock.ohlcv_candle_limit = MagicMock(return_value=1000)
 
+    # Missing lookback configuration is deprecated
+    PairListManager(exchange_mock, whitelist_conf, MagicMock())
+    assert log_has_re(
+        r"DEPRECATED: Using VolatilityFilter without lookback_days or lookback_period.*", caplog
+    )
+
+    # The fallback does not apply once a lookback_timeframe is given
+    volatility_filter = {"method": "VolatilityFilter", "lookback_timeframe": "1h"}
+    whitelist_conf["pairlists"] = [{"method": "StaticPairList"}, volatility_filter]
+
     with pytest.raises(
-        OperationalException, match=r"VolatilityFilter requires lookback_days to be >= 1*"
+        OperationalException,
+        match=r"VolatilityFilter requires lookback_period to be set when using lookback_timeframe",
+    ):
+        PairListManager(exchange_mock, whitelist_conf, MagicMock())
+
+    volatility_filter = {"method": "VolatilityFilter", "lookback_days": -1}
+    whitelist_conf["pairlists"] = [{"method": "StaticPairList"}, volatility_filter]
+
+    with pytest.raises(
+        OperationalException,
+        match=r"VolatilityFilter requires lookback_days to be >= 1",
     ):
         PairListManager(exchange_mock, whitelist_conf, MagicMock())
 
@@ -1161,11 +1278,49 @@ def test_VolatilityFilter_error(mocker, whitelist_conf) -> None:
     whitelist_conf["pairlists"] = [{"method": "StaticPairList"}, volatility_filter]
     with pytest.raises(
         OperationalException,
-        match=r"VolatilityFilter requires lookback_days to not exceed exchange max",
+        match=r"VolatilityFilter requires lookback_period to not exceed exchange max",
     ):
         PairListManager(exchange_mock, whitelist_conf, MagicMock())
 
-    volatility_filter = {"method": "VolatilityFilter", "sort_direction": "Random"}
+    volatility_filter = {"method": "VolatilityFilter", "lookback_period": 2000}
+    whitelist_conf["pairlists"] = [{"method": "StaticPairList"}, volatility_filter]
+    with pytest.raises(
+        OperationalException,
+        match=r"VolatilityFilter requires lookback_period to not exceed exchange max",
+    ):
+        PairListManager(exchange_mock, whitelist_conf, MagicMock())
+
+    volatility_filter = {"method": "VolatilityFilter", "lookback_period": -1}
+    whitelist_conf["pairlists"] = [{"method": "StaticPairList"}, volatility_filter]
+    with pytest.raises(
+        OperationalException, match=r"VolatilityFilter requires lookback_period to be >= 1"
+    ):
+        PairListManager(exchange_mock, whitelist_conf, MagicMock())
+
+    volatility_filter = {"method": "VolatilityFilter", "lookback_days": 10, "lookback_period": 10}
+    whitelist_conf["pairlists"] = [{"method": "StaticPairList"}, volatility_filter]
+    with pytest.raises(
+        OperationalException,
+        match=r"Ambiguous configuration: lookback_days and lookback_period both set in pairlist",
+    ):
+        PairListManager(exchange_mock, whitelist_conf, MagicMock())
+
+    # An explicit "lookback_days: 0" must not invalidate a configured lookback_period
+    volatility_filter = {
+        "method": "VolatilityFilter",
+        "lookback_days": 0,
+        "lookback_timeframe": "1h",
+        "lookback_period": 5,
+    }
+    whitelist_conf["pairlists"] = [{"method": "StaticPairList"}, volatility_filter]
+    handler = PairListManager(exchange_mock, whitelist_conf, MagicMock())._pairlist_handlers[1]
+    assert (handler._lookback_timeframe, handler._lookback_period) == ("1h", 5)
+
+    volatility_filter = {
+        "method": "VolatilityFilter",
+        "lookback_days": 10,
+        "sort_direction": "Random",
+    }
     whitelist_conf["pairlists"] = [{"method": "StaticPairList"}, volatility_filter]
     with pytest.raises(
         OperationalException,
@@ -1270,10 +1425,23 @@ def test_ShuffleFilter_init(mocker, whitelist_conf, caplog) -> None:
         {"method": "StaticPairList"},
         {"method": "ShuffleFilter", "seed": 43},
     ]
+    whitelist_conf["runmode"] = RunMode.BACKTEST
 
     exchange = get_patched_exchange(mocker, whitelist_conf)
     plm = PairListManager(exchange, whitelist_conf)
     assert log_has("Backtesting mode detected, applying seed value: 43", caplog)
+
+    plm.refresh_pairlist()
+    pl1 = deepcopy(plm.whitelist)
+    plm.refresh_pairlist()
+    assert plm.whitelist != pl1
+    assert set(plm.whitelist) == set(pl1)
+
+    caplog.clear()
+    whitelist_conf["runmode"] = RunMode.DRY_RUN
+    plm = PairListManager(exchange, whitelist_conf)
+    assert not log_has("Backtesting mode detected, applying seed value: 42", caplog)
+    assert log_has("Live mode detected, not applying seed.", caplog)
 
     with time_machine.travel("2021-09-01 05:01:00 +00:00") as t:
         plm.refresh_pairlist()
@@ -1281,15 +1449,30 @@ def test_ShuffleFilter_init(mocker, whitelist_conf, caplog) -> None:
         plm.refresh_pairlist()
         assert plm.whitelist == pl1
 
+        target = plm._pairlist_handlers[1]._random
+        shuffle_mock = mocker.patch.object(target, "shuffle", wraps=target.shuffle)
+
         t.shift(timedelta(minutes=10))
         plm.refresh_pairlist()
-        assert plm.whitelist != pl1
+        assert shuffle_mock.call_count == 1
+        assert set(plm.whitelist) == set(pl1)
 
-    caplog.clear()
-    whitelist_conf["runmode"] = RunMode.DRY_RUN
-    plm = PairListManager(exchange, whitelist_conf)
-    assert not log_has("Backtesting mode detected, applying seed value: 42", caplog)
-    assert log_has("Live mode detected, not applying seed.", caplog)
+
+@pytest.mark.parametrize("shuffle_frequency", ["candles", "Iteration"])
+def test_ShuffleFilter_invalid_shuffle_frequency(mocker, whitelist_conf, shuffle_frequency) -> None:
+    whitelist_conf["pairlists"] = [
+        {"method": "StaticPairList"},
+        {"method": "ShuffleFilter", "shuffle_frequency": shuffle_frequency},
+    ]
+    exchange = get_patched_exchange(mocker, whitelist_conf)
+
+    with pytest.raises(
+        OperationalException,
+        match=r"^ShuffleFilter: `shuffle_frequency` not configured correctly "
+        rf"\(got `{shuffle_frequency}`\)\. "
+        r"Supported values are `candle` and `iteration`\.",
+    ):
+        PairListManager(exchange, whitelist_conf)
 
 
 @pytest.mark.usefixtures("init_persistence")
@@ -1381,7 +1564,7 @@ def test_gen_pair_whitelist_not_supported(mocker, default_conf, tickers) -> None
     )
 
     with pytest.raises(
-        OperationalException, match=r"Exchange does not support dynamic whitelist.*"
+        OperationalException, match=r"Exchange .* does not support dynamic whitelist.*"
     ):
         get_patched_freqtradebot(mocker, default_conf)
 
@@ -1395,7 +1578,9 @@ def test_pair_whitelist_not_supported_Spread(mocker, default_conf, tickers) -> N
         exchange_has=MagicMock(return_value=False),
     )
 
-    with pytest.raises(OperationalException, match=r"Exchange does not support fetchTickers, .*"):
+    with pytest.raises(
+        OperationalException, match=r"Exchange .* does not support fetchTickers, .*"
+    ):
         get_patched_freqtradebot(mocker, default_conf)
 
     mocker.patch(f"{EXMS}.exchange_has", MagicMock(return_value=True))
@@ -1452,7 +1637,7 @@ def test__whitelist_for_active_markets(
     pairlist_handler = freqtrade.pairlists._pairlist_handlers[0]
     new_whitelist = pairlist_handler._whitelist_for_active_markets(whitelist)
 
-    assert set(new_whitelist) == set(["ETH/BTC", "TKN/BTC"])
+    assert set(new_whitelist) == {"ETH/BTC", "TKN/BTC"}
     assert log_message in caplog.text
 
 
@@ -1468,6 +1653,60 @@ def test__whitelist_for_active_markets_empty(mocker, whitelist_conf, pairlist, t
     pairlist_handler = freqtrade.pairlists._pairlist_handlers[0]
     with pytest.raises(OperationalException, match=r"Markets not loaded.*"):
         pairlist_handler._whitelist_for_active_markets(["ETH/BTC"])
+
+
+@pytest.mark.parametrize(
+    "pairlist_conf",
+    [
+        {"method": "VolumePairList", "number_assets": 10},
+        {"method": "PercentChangePairList", "number_assets": 10},
+        {"method": "VolatilityFilter"},
+        {"method": "RangeStabilityFilter"},
+    ],
+)
+def test_lookback_parameters_defaults(mocker, whitelist_conf, pairlist_conf):
+    # The lookback defaults must match what the handler resolves to without config
+    whitelist_conf["pairlists"] = [{"method": "StaticPairList"}, pairlist_conf]
+
+    mocker.patch(f"{EXMS}.exchange_has", MagicMock(return_value=True))
+    exchange = get_patched_exchange(mocker, whitelist_conf)
+    handler = PairListManager(exchange, whitelist_conf, MagicMock())._pairlist_handlers[1]
+    params = handler.available_parameters()
+
+    assert handler._lookback_timeframe == params["lookback_timeframe"]["default"]
+    assert handler._lookback_period == params["lookback_period"]["default"]
+    assert params["lookback_days"]["default"] is None
+
+
+@pytest.mark.parametrize(
+    "lookback_conf",
+    [
+        {},
+        {"lookback_days": 0},
+        {"lookback_period": 0},
+        {"lookback_days": 0, "lookback_period": 0},
+        {"lookback_timeframe": "1d"},
+    ],
+)
+def test_volumepairlist_no_range(mocker, whitelist_conf, lookback_conf, caplog):
+    # An explicit lookback of 0 must not enable the lookback range
+    whitelist_conf["pairlists"][0].update(lookback_conf)
+
+    mocker.patch(f"{EXMS}.exchange_has", MagicMock(return_value=True))
+    freqtrade = get_patched_freqtradebot(mocker, whitelist_conf)
+    pairlist_handler = freqtrade.pairlists._pairlist_handlers[0]
+    assert pairlist_handler._use_range is False
+    assert pairlist_handler.needstickers is True
+
+    # A lookback_timeframe without lookback_period has no effect - warn about it
+    warning = r"VolumePairList is configured with lookback_timeframe .* the lookback range"
+    assert log_has_re(warning, caplog) == ("lookback_timeframe" in lookback_conf)
+
+    whitelist_conf["pairlists"][0].update({"lookback_days": -1})
+    with pytest.raises(
+        OperationalException, match=r"VolumePairList requires lookback_days to be >= 0"
+    ):
+        get_patched_freqtradebot(mocker, whitelist_conf)
 
 
 def test_volumepairlist_invalid_sortvalue(mocker, whitelist_conf):
@@ -1557,6 +1796,7 @@ def test_agefilter_min_days_listed_too_large(mocker, default_conf, markets, tick
 
 def test_agefilter_caching(mocker, markets, whitelist_conf_agefilter, tickers, ohlcv_history):
     with time_machine.travel("2021-09-01 05:00:00 +00:00") as t:
+        ohlcv_history = as_daily_candles(ohlcv_history)
         ohlcv_data = {
             ("ETH/BTC", "1d", CandleType.SPOT): ohlcv_history,
             ("TKN/BTC", "1d", CandleType.SPOT): ohlcv_history,
@@ -1585,34 +1825,113 @@ def test_agefilter_caching(mocker, markets, whitelist_conf_agefilter, tickers, o
             ("ETH/BTC", "1d", CandleType.SPOT): ohlcv_history,
             ("TKN/BTC", "1d", CandleType.SPOT): ohlcv_history,
             ("LTC/BTC", "1d", CandleType.SPOT): ohlcv_history,
-            ("XRP/BTC", "1d", CandleType.SPOT): ohlcv_history.iloc[[0]],
+            ("XRP/BTC", "1d", CandleType.SPOT): ohlcv_history.iloc[[-1]],
         }
         mocker.patch(f"{EXMS}.refresh_latest_ohlcv", return_value=ohlcv_data)
         freqtrade.pairlists.refresh_pairlist()
         assert len(freqtrade.pairlists.whitelist) == 3
-        assert freqtrade.exchange.refresh_latest_ohlcv.call_count == 1
+        # Only XRP/BTC is fetched, the other pairs have a known listing date
+        freqtrade.exchange.refresh_latest_ohlcv.assert_called_once()
+        assert freqtrade.exchange.refresh_latest_ohlcv.call_args[0][0] == [
+            ("XRP/BTC", "1d", CandleType.SPOT)
+        ]
 
-        # Move to next day
+        # Move to next day - XRP/BTC is now old enough, without refetching
         t.move_to("2021-09-02 01:00:00 +00:00")
         mocker.patch(f"{EXMS}.refresh_latest_ohlcv", return_value=ohlcv_data)
         freqtrade.pairlists.refresh_pairlist()
-        assert len(freqtrade.pairlists.whitelist) == 3
-        assert freqtrade.exchange.refresh_latest_ohlcv.call_count == 1
+        assert len(freqtrade.pairlists.whitelist) == 4
+        assert freqtrade.exchange.refresh_latest_ohlcv.call_count == 0
 
-        # Move another day with fresh mocks (now the pair is old enough)
         t.move_to("2021-09-03 01:00:00 +00:00")
-        # Called once for XRP/BTC
-        ohlcv_data = {
-            ("ETH/BTC", "1d", CandleType.SPOT): ohlcv_history,
-            ("TKN/BTC", "1d", CandleType.SPOT): ohlcv_history,
-            ("LTC/BTC", "1d", CandleType.SPOT): ohlcv_history,
-            ("XRP/BTC", "1d", CandleType.SPOT): ohlcv_history,
-        }
-        mocker.patch(f"{EXMS}.refresh_latest_ohlcv", return_value=ohlcv_data)
         freqtrade.pairlists.refresh_pairlist()
         assert len(freqtrade.pairlists.whitelist) == 4
-        # Called once (only for XRP/BTC)
-        assert freqtrade.exchange.refresh_latest_ohlcv.call_count == 1
+        assert freqtrade.exchange.refresh_latest_ohlcv.call_count == 0
+
+
+def test_agefilter_tracks_age_without_refetching(mocker, agefilter_config, time_machine):
+    time_machine.move_to("2026-09-01 23:58:00+00:00", tick=False)
+    agefilter_config["exchange"]["pair_whitelist"] = ["ETH/BTC", "TKN/BTC"]
+    exchange = get_patched_exchange(mocker, agefilter_config)
+    pairlist_manager = PairListManager(exchange, agefilter_config)
+    eth_key = ("ETH/BTC", "1d", CandleType.SPOT)
+    tkn_key = ("TKN/BTC", "1d", CandleType.SPOT)
+    candles = generate_test_data("1d", 4, "2026-08-29 00:00:00+00:00")
+    refresh = mocker.patch.object(
+        exchange,
+        "refresh_latest_ohlcv",
+        # ETH/BTC listed 2 days ago (old enough), TKN/BTC 1 day ago (too young)
+        return_value={
+            eth_key: candles.iloc[1:3],
+            tkn_key: candles.iloc[2:3],
+        },
+    )
+
+    pairlist_manager.refresh_pairlist()
+    assert pairlist_manager.whitelist == ["ETH/BTC"]
+    refresh.assert_called_once_with(
+        [eth_key, tkn_key], since_ms=dt_ts(dt_utc(2026, 8, 26)), cache=False
+    )
+
+    time_machine.move_to("2026-09-01 23:59:59+00:00", tick=False)
+    pairlist_manager.refresh_pairlist()
+    assert pairlist_manager.whitelist == ["ETH/BTC"]
+    assert refresh.call_count == 1
+
+    # Ages follow the UTC day - TKN/BTC becomes old enough, ETH/BTC is at max age
+    time_machine.move_to("2026-09-02 00:00:00+00:00", tick=False)
+    pairlist_manager.refresh_pairlist()
+    assert pairlist_manager.whitelist == ["ETH/BTC", "TKN/BTC"]
+    assert refresh.call_count == 1
+
+    # ETH/BTC exceeds max_days_listed
+    time_machine.move_to("2026-09-03 00:00:00+00:00", tick=False)
+    pairlist_manager.refresh_pairlist()
+    assert pairlist_manager.whitelist == ["TKN/BTC"]
+    assert refresh.call_count == 1
+
+    # A restart produces the same result from freshly fetched candles.
+    refresh.return_value = {
+        eth_key: generate_test_data("1d", 4, "2026-08-30 00:00:00+00:00"),
+        tkn_key: generate_test_data("1d", 3, "2026-08-31 00:00:00+00:00"),
+    }
+    restarted_manager = PairListManager(exchange, agefilter_config)
+    restarted_manager.refresh_pairlist()
+    assert restarted_manager.whitelist == ["TKN/BTC"]
+    assert refresh.call_count == 2
+    refresh.assert_called_with([eth_key, tkn_key], since_ms=dt_ts(dt_utc(2026, 8, 28)), cache=False)
+
+
+def test_agefilter_retries_missing_data(mocker, agefilter_config, time_machine, caplog):
+    time_machine.move_to("2026-09-01 12:00:00+00:00", tick=False)
+    exchange = get_patched_exchange(mocker, agefilter_config)
+    pairlist_manager = PairListManager(exchange, agefilter_config)
+    candle_key = ("ETH/BTC", "1d", CandleType.SPOT)
+    # Failed fetch - retried on the next iteration
+    refresh = mocker.patch.object(exchange, "refresh_latest_ohlcv", return_value={})
+
+    pairlist_manager.refresh_pairlist()
+    assert pairlist_manager.whitelist == []
+    pairlist_manager.refresh_pairlist()
+    assert pairlist_manager.whitelist == []
+    assert refresh.call_count == 2
+    assert not log_has_re(r"Removed ETH/BTC from whitelist", caplog)
+    refresh.reset_mock()
+
+    # No completed candle yet - retried on the next UTC day
+    refresh.return_value = {candle_key: generate_test_data("1d", 0, "2026-09-01 00:00:00+00:00")}
+    pairlist_manager.refresh_pairlist()
+    pairlist_manager.refresh_pairlist()
+    assert pairlist_manager.whitelist == []
+    assert refresh.call_count == 1
+    assert log_has_re(r"Removed ETH/BTC from whitelist, because no daily candles", caplog)
+    refresh.reset_mock()
+
+    time_machine.move_to("2026-09-03 00:00:00+00:00", tick=False)
+    refresh.return_value = {candle_key: generate_test_data("1d", 2, "2026-09-01 00:00:00+00:00")}
+    pairlist_manager.refresh_pairlist()
+    assert pairlist_manager.whitelist == ["ETH/BTC"]
+    assert refresh.call_count == 1
 
 
 def test_OffsetFilter_error(mocker, whitelist_conf) -> None:
@@ -1627,10 +1946,10 @@ def test_OffsetFilter_error(mocker, whitelist_conf) -> None:
         PairListManager(MagicMock, whitelist_conf)
 
 
-def test_rangestabilityfilter_checks(mocker, default_conf, markets, tickers):
+def test_rangestabilityfilter_checks(mocker, default_conf, markets, tickers, caplog):
     default_conf["pairlists"] = [
         {"method": "VolumePairList", "number_assets": 10},
-        {"method": "RangeStabilityFilter", "lookback_days": 99999},
+        {"method": "RangeStabilityFilter"},
     ]
 
     mocker.patch.multiple(
@@ -1640,9 +1959,34 @@ def test_rangestabilityfilter_checks(mocker, default_conf, markets, tickers):
         get_tickers=tickers,
     )
 
+    # Missing lookback configuration is deprecated
+    get_patched_freqtradebot(mocker, default_conf)
+    assert log_has_re(
+        r"DEPRECATED: Using RangeStabilityFilter without lookback_days or lookback_period.*",
+        caplog,
+    )
+
+    # The fallback does not apply once a lookback_timeframe is given
+    default_conf["pairlists"] = [
+        {"method": "VolumePairList", "number_assets": 10},
+        {"method": "RangeStabilityFilter", "lookback_timeframe": "1h"},
+    ]
+
     with pytest.raises(
         OperationalException,
-        match=r"RangeStabilityFilter requires lookback_days to not exceed "
+        match=r"RangeStabilityFilter requires lookback_period to be set when using "
+        r"lookback_timeframe",
+    ):
+        get_patched_freqtradebot(mocker, default_conf)
+
+    default_conf["pairlists"] = [
+        {"method": "VolumePairList", "number_assets": 10},
+        {"method": "RangeStabilityFilter", "lookback_days": 99999},
+    ]
+
+    with pytest.raises(
+        OperationalException,
+        match=r"RangeStabilityFilter requires lookback_period to not exceed "
         r"exchange max request size \([0-9]+\)",
     ):
         get_patched_freqtradebot(mocker, default_conf)
@@ -1659,12 +2003,47 @@ def test_rangestabilityfilter_checks(mocker, default_conf, markets, tickers):
 
     default_conf["pairlists"] = [
         {"method": "VolumePairList", "number_assets": 10},
+        {"method": "RangeStabilityFilter", "lookback_timeframe": "1h", "lookback_period": 99999},
+    ]
+
+    with pytest.raises(
+        OperationalException,
+        match=r"RangeStabilityFilter requires lookback_period to not exceed "
+        r"exchange max request size \([0-9]+\)",
+    ):
+        get_patched_freqtradebot(mocker, default_conf)
+
+    default_conf["pairlists"] = [
+        {"method": "VolumePairList", "number_assets": 10},
+        {"method": "RangeStabilityFilter", "lookback_days": 10, "lookback_period": 10},
+    ]
+
+    with pytest.raises(
+        OperationalException,
+        match=r"Ambiguous configuration: lookback_days and lookback_period both set in pairlist",
+    ):
+        get_patched_freqtradebot(mocker, default_conf)
+
+    default_conf["pairlists"] = [
+        {"method": "VolumePairList", "number_assets": 10},
+        {"method": "RangeStabilityFilter", "lookback_days": 10, "lookback_timeframe": "1h"},
+    ]
+
+    with pytest.raises(
+        OperationalException,
+        match=r"Ambiguous configuration: lookback_days implies a lookback_timeframe of 1d, "
+        r"but lookback_timeframe is set to 1h\..*",
+    ):
+        get_patched_freqtradebot(mocker, default_conf)
+
+    default_conf["pairlists"] = [
+        {"method": "VolumePairList", "number_assets": 10},
         {"method": "RangeStabilityFilter", "sort_direction": "something"},
     ]
 
     with pytest.raises(
         OperationalException,
-        match="RangeStabilityFilter requires sort_direction to be either None.*",
+        match=r"RangeStabilityFilter requires sort_direction to be either None\.*",
     ):
         get_patched_freqtradebot(mocker, default_conf)
 
@@ -1728,6 +2107,86 @@ def test_rangestabilityfilter_caching(
     assert freqtrade.exchange.refresh_latest_ohlcv.call_count == previous_call_count
 
 
+@pytest.mark.parametrize(
+    "pairlistconfig",
+    [
+        {
+            "method": "RangeStabilityFilter",
+            "lookback_timeframe": "1h",
+            "lookback_period": 24,
+            "min_rate_of_change": 0,
+        },
+        {
+            "method": "VolatilityFilter",
+            "lookback_timeframe": "1h",
+            "lookback_period": 24,
+            "min_volatility": 0,
+        },
+    ],
+)
+def test_range_volatility_filter_lookback_timeframe(
+    mocker, markets, default_conf, tickers, pairlistconfig
+):
+    default_conf["pairlists"] = [
+        {"method": "VolumePairList", "number_assets": 10},
+        pairlistconfig,
+    ]
+    df = generate_test_data("1h", 30, "2022-01-13 12:00:00+00:00", random_seed=42)
+    ohlcv_data = {
+        (pair, "1h", CandleType.SPOT): df
+        for pair in ["ETH/BTC", "TKN/BTC", "LTC/BTC", "XRP/BTC", "HOT/BTC", "BLK/BTC"]
+    }
+    refresh_mock = MagicMock(return_value=ohlcv_data)
+    mocker.patch.multiple(
+        EXMS,
+        markets=PropertyMock(return_value=markets),
+        exchange_has=MagicMock(return_value=True),
+        get_tickers=tickers,
+        refresh_latest_ohlcv=refresh_mock,
+    )
+    freqtrade = get_patched_freqtradebot(mocker, default_conf)
+    freqtrade.pairlists.refresh_pairlist()
+    assert len(freqtrade.pairlists.whitelist) == 5
+    assert refresh_mock.call_count == 1
+    # Candles must be requested in the configured lookback timeframe
+    assert all(p[1] == "1h" for p in refresh_mock.call_args_list[0][0][0])
+
+
+@pytest.mark.parametrize(
+    "pairlistconfig",
+    [
+        {"method": "RangeStabilityFilter", "lookback_days": 2, "min_rate_of_change": 0},
+        {"method": "VolatilityFilter", "lookback_days": 2, "min_volatility": 0},
+    ],
+)
+def test_range_volatility_filter_cache_expires_during_download(
+    mocker, markets, default_conf, tickers, ohlcv_history, pairlistconfig
+):
+    default_conf["pairlists"] = [{"method": "StaticPairList"}, pairlistconfig]
+    mocker.patch.multiple(
+        EXMS,
+        markets=PropertyMock(return_value=markets),
+        exchange_has=MagicMock(return_value=True),
+        get_tickers=tickers,
+    )
+    freqtrade = get_patched_freqtradebot(mocker, default_conf)
+    pairlist_handler = freqtrade.pairlists._pairlist_handlers[1]
+    pairs = ["ETH/BTC", "LTC/BTC", "XRP/BTC"]
+
+    def refresh(needed_pairs, *, lookback_period):
+        # Cached entries expire while the candles for the remaining pairs are downloaded
+        pairlist_handler._pair_cache.clear()
+        return {p: ohlcv_history for p in needed_pairs}
+
+    refresh_mock = mocker.patch.object(
+        freqtrade.exchange, "refresh_ohlcv_with_cache", side_effect=refresh
+    )
+    assert pairlist_handler.filter_pairlist(pairs[:2], {}) == pairs[:2]
+
+    assert pairlist_handler.filter_pairlist(pairs, {}) == pairs
+    assert [p[0] for p in refresh_mock.call_args_list[-1][0][0]] == ["XRP/BTC"]
+
+
 def test_spreadfilter_invalid_data(mocker, default_conf, markets, tickers, caplog):
     default_conf["pairlists"] = [
         {"method": "VolumePairList", "number_assets": 10},
@@ -1767,20 +2226,26 @@ def test_spreadfilter_invalid_data(mocker, default_conf, markets, tickers, caplo
                 "min_price": 0.00000010,
                 "max_price": 1.0,
             },
-            "[{'PriceFilter': 'PriceFilter - Filtering pairs priced below "
-            "0.1% or below 0.00000010 or above 1.00000000.'}]",
+            (
+                "[{'PriceFilter': 'PriceFilter - Filtering pairs priced below "
+                "0.1% or below 0.00000010 or above 1.00000000.'}]"
+            ),
             None,
         ),
         (
             {"method": "PriceFilter", "low_price_ratio": 0.001, "min_price": 0.00000010},
-            "[{'PriceFilter': 'PriceFilter - Filtering pairs priced below 0.1% "
-            "or below 0.00000010.'}]",
+            (
+                "[{'PriceFilter': 'PriceFilter - Filtering pairs priced below 0.1% "
+                "or below 0.00000010.'}]"
+            ),
             None,
         ),
         (
             {"method": "PriceFilter", "low_price_ratio": 0.001, "max_price": 1.00010000},
-            "[{'PriceFilter': 'PriceFilter - Filtering pairs priced below 0.1% "
-            "or above 1.00010000.'}]",
+            (
+                "[{'PriceFilter': 'PriceFilter - Filtering pairs priced below 0.1% "
+                "or above 1.00010000.'}]"
+            ),
             None,
         ),
         (
@@ -1819,9 +2284,24 @@ def test_spreadfilter_invalid_data(mocker, default_conf, markets, tickers, caplo
             "PriceFilter requires max_value to be >= 0",
         ),  # OperationalException expected
         (
+            {"method": "DelistFilter", "max_days_from_now": -1},
+            None,
+            "DelistFilter requires max_days_from_now to be >= 0",
+        ),  # ConfigurationError expected
+        (
+            {"method": "DelistFilter", "max_days_from_now": 1},
+            (
+                "[{'DelistFilter': 'DelistFilter - Filtering pairs that will be delisted in the "
+                "next 1 days.'}]"
+            ),
+            None,
+        ),  # ConfigurationError expected
+        (
             {"method": "RangeStabilityFilter", "lookback_days": 10, "min_rate_of_change": 0.01},
-            "[{'RangeStabilityFilter': 'RangeStabilityFilter - Filtering pairs with rate "
-            "of change below 0.01 over the last days.'}]",
+            (
+                "[{'RangeStabilityFilter': 'RangeStabilityFilter - Filtering pairs with rate "
+                "of change below 0.01 over the last 10 x 1d candles.'}]"
+            ),
             None,
         ),
         (
@@ -1831,8 +2311,23 @@ def test_spreadfilter_invalid_data(mocker, default_conf, markets, tickers, caplo
                 "min_rate_of_change": 0.01,
                 "max_rate_of_change": 0.99,
             },
-            "[{'RangeStabilityFilter': 'RangeStabilityFilter - Filtering pairs with rate "
-            "of change below 0.01 and above 0.99 over the last days.'}]",
+            (
+                "[{'RangeStabilityFilter': 'RangeStabilityFilter - Filtering pairs with rate "
+                "of change below 0.01 and above 0.99 over the last 10 x 1d candles.'}]"
+            ),
+            None,
+        ),
+        (
+            {
+                "method": "RangeStabilityFilter",
+                "lookback_timeframe": "1h",
+                "lookback_period": 72,
+                "min_rate_of_change": 0.01,
+            },
+            (
+                "[{'RangeStabilityFilter': 'RangeStabilityFilter - Filtering pairs with rate "
+                "of change below 0.01 over the last 72 x 1h candles.'}]"
+            ),
             None,
         ),
         (
@@ -1878,7 +2373,12 @@ def test_pairlistmanager_no_pairlist(mocker, whitelist_conf):
 
     whitelist_conf["pairlists"] = []
 
-    with pytest.raises(OperationalException, match=r"No Pairlist Handlers defined"):
+    with pytest.raises(OperationalException, match=r"pairlists: List should have at least 1 item"):
+        get_patched_freqtradebot(mocker, whitelist_conf)
+
+    del whitelist_conf["pairlists"]
+
+    with pytest.raises(OperationalException, match=r"Missing required setting\(s\): pairlists"):
         get_patched_freqtradebot(mocker, whitelist_conf)
 
 
@@ -1895,6 +2395,26 @@ def test_pairlistmanager_no_pairlist(mocker, whitelist_conf):
         # Happy path: Descending order, all values filled
         (
             [{"method": "StaticPairList"}, {"method": "PerformanceFilter"}],
+            ["ETH/BTC", "TKN/BTC"],
+            [
+                {"pair": "TKN/BTC", "profit_ratio": 0.05, "count": 3},
+                {"pair": "ETH/BTC", "profit_ratio": 0.04, "count": 2},
+            ],
+            ["TKN/BTC", "ETH/BTC"],
+        ),
+        # Happy path with a lookback window - mocked data, so results won't change
+        (
+            [{"method": "StaticPairList"}, {"method": "PerformanceFilter", "minutes": 1440}],
+            ["ETH/BTC", "TKN/BTC"],
+            [
+                {"pair": "TKN/BTC", "profit_ratio": 0.05, "count": 3},
+                {"pair": "ETH/BTC", "profit_ratio": 0.04, "count": 2},
+            ],
+            ["TKN/BTC", "ETH/BTC"],
+        ),
+        # minutes: None behaves like an unset lookback window
+        (
+            [{"method": "StaticPairList"}, {"method": "PerformanceFilter", "minutes": None}],
             ["ETH/BTC", "TKN/BTC"],
             [
                 {"pair": "TKN/BTC", "profit_ratio": 0.05, "count": 3},
@@ -1956,7 +2476,9 @@ def test_performance_filter(
     tickers,
     markets,
     ohlcv_history_list,
+    time_machine,
 ):
+    time_machine.move_to("2021-09-01 05:00:00 +00:00", tick=False)
     allowlist_conf = whitelist_conf
     allowlist_conf["pairlists"] = pairlists
     allowlist_conf["exchange"]["pair_whitelist"] = pair_allowlist
@@ -1969,13 +2491,17 @@ def test_performance_filter(
         EXMS,
         get_historic_ohlcv=MagicMock(return_value=ohlcv_history_list),
     )
-    mocker.patch.multiple(
-        "freqtrade.persistence.Trade",
-        get_overall_performance=MagicMock(return_value=overall_performance),
+    perf_mock = mocker.patch(
+        "freqtrade.persistence.Trade.get_overall_performance",
+        return_value=overall_performance,
     )
     freqtrade.pairlists.refresh_pairlist()
     allowlist = freqtrade.pairlists.whitelist
     assert allowlist == allowlist_result
+
+    minutes = pairlists[-1].get("minutes")
+    expected_start = dt_now() - timedelta(minutes=minutes) if minutes else None
+    perf_mock.assert_called_once_with(expected_start)
 
 
 @pytest.mark.parametrize(
@@ -2027,11 +2553,7 @@ def test_expand_pairlist(wildcardlist, pairs, expected):
             },
         }
         assert sorted(dynamic_expand_pairlist(conf, pairs)) == sorted(
-            expected
-            + [
-                "BTC/USDT:USDT",
-                "XRP/BUSD",
-            ]
+            [*expected, "BTC/USDT:USDT", "XRP/BUSD"]
         )
 
 
@@ -2133,7 +2655,7 @@ def test_ProducerPairlist(mocker, whitelist_conf, markets):
     dp = DataProvider(whitelist_conf, exchange, None)
     pairs = ["ETH/BTC", "LTC/BTC", "XRP/BTC"]
     # different producer
-    dp._set_producer_pairs(pairs + ["MEEP/USDT"], "default")
+    dp._set_producer_pairs([*pairs, "MEEP/USDT"], "default")
     pm = PairListManager(exchange, whitelist_conf, dp)
     pm.refresh_pairlist()
     assert pm.whitelist == []
@@ -2156,7 +2678,7 @@ def test_ProducerPairlist(mocker, whitelist_conf, markets):
     pm = PairListManager(exchange, whitelist_conf, dp)
     pm.refresh_pairlist()
     assert len(pm.whitelist) == 4
-    assert pm.whitelist == ["TKN/BTC"] + pairs
+    assert pm.whitelist == ["TKN/BTC", *pairs]
 
 
 @pytest.mark.usefixtures("init_persistence")
@@ -2207,7 +2729,7 @@ def test_FullTradesFilter(mocker, default_conf_usdt, fee, caplog) -> None:
 
 
 @pytest.mark.parametrize(
-    "pairlists,trade_mode,result",
+    "pairlists,trade_mode,result,coin_market_calls",
     [
         (
             [
@@ -2217,6 +2739,7 @@ def test_FullTradesFilter(mocker, default_conf_usdt, fee, caplog) -> None:
             ],
             "spot",
             ["BTC/USDT", "ETH/USDT"],
+            1,
         ),
         (
             [
@@ -2226,6 +2749,7 @@ def test_FullTradesFilter(mocker, default_conf_usdt, fee, caplog) -> None:
             ],
             "spot",
             ["BTC/USDT", "ETH/USDT", "XRP/USDT", "ADA/USDT"],
+            1,
         ),
         (
             [
@@ -2235,6 +2759,7 @@ def test_FullTradesFilter(mocker, default_conf_usdt, fee, caplog) -> None:
             ],
             "spot",
             ["BTC/USDT", "ETH/USDT", "XRP/USDT"],
+            1,
         ),
         (
             [
@@ -2244,6 +2769,7 @@ def test_FullTradesFilter(mocker, default_conf_usdt, fee, caplog) -> None:
             ],
             "spot",
             ["BTC/USDT", "ETH/USDT", "XRP/USDT"],
+            1,
         ),
         (
             [
@@ -2252,6 +2778,7 @@ def test_FullTradesFilter(mocker, default_conf_usdt, fee, caplog) -> None:
             ],
             "spot",
             ["BTC/USDT", "ETH/USDT", "XRP/USDT"],
+            1,
         ),
         (
             [
@@ -2260,6 +2787,7 @@ def test_FullTradesFilter(mocker, default_conf_usdt, fee, caplog) -> None:
             ],
             "spot",
             ["BTC/USDT", "ETH/USDT"],
+            1,
         ),
         (
             [
@@ -2268,6 +2796,7 @@ def test_FullTradesFilter(mocker, default_conf_usdt, fee, caplog) -> None:
             ],
             "futures",
             ["ETH/USDT:USDT"],
+            1,
         ),
         (
             [
@@ -2276,11 +2805,64 @@ def test_FullTradesFilter(mocker, default_conf_usdt, fee, caplog) -> None:
             ],
             "futures",
             ["ETH/USDT:USDT", "ADA/USDT:USDT"],
+            1,
+        ),
+        (
+            [
+                # MarketCapPairList as generator - futures, 1 category
+                {"method": "MarketCapPairList", "number_assets": 2, "categories": ["layer-1"]}
+            ],
+            "futures",
+            ["ETH/USDT:USDT", "ADA/USDT:USDT"],
+            ["layer-1"],
+        ),
+        (
+            [
+                # MarketCapPairList as generator - futures, 1 category
+                {
+                    "method": "MarketCapPairList",
+                    "number_assets": 2,
+                    "categories": ["layer-1", "protocol"],
+                }
+            ],
+            "futures",
+            ["ETH/USDT:USDT", "ADA/USDT:USDT"],
+            ["layer-1", "protocol"],
+        ),
+        (
+            [
+                # Blacklist high MC pairs
+                {"method": "StaticPairList", "allow_inactive": True},
+                {"method": "MarketCapPairList", "mode": "blacklist"},
+            ],
+            "spot",
+            ["LTC/USDT", "NEO/USDT", "TKN/USDT", "ETC/USDT"],
+            1,
+        ),
+        (
+            [
+                # Blacklist high MC pairs
+                {"method": "StaticPairList", "allow_inactive": True},
+                {"method": "MarketCapPairList", "mode": "blacklist", "max_rank": 2},
+            ],
+            "spot",
+            ["LTC/USDT", "XRP/USDT", "NEO/USDT", "TKN/USDT", "ETC/USDT", "ADA/USDT"],
+            1,
+        ),
+        (
+            [
+                # Blacklist top 6 MarketCap pairs - removes XRP which is at spot 6.
+                {"method": "StaticPairList", "allow_inactive": True},
+                {"method": "MarketCapPairList", "mode": "blacklist", "max_rank": 6},
+            ],
+            "spot",
+            ["LTC/USDT", "NEO/USDT", "TKN/USDT", "ETC/USDT", "ADA/USDT"],
+            1,
         ),
     ],
 )
 def test_MarketCapPairList_filter(
-    mocker, default_conf_usdt, trade_mode, markets, pairlists, result
+    mocker, default_conf_usdt, trade_mode, markets, pairlists, result, coin_market_calls
 ):
     test_value = [
         {"symbol": "btc"},
@@ -2304,8 +2886,16 @@ def test_MarketCapPairList_filter(
         markets=PropertyMock(return_value=markets),
         exchange_has=MagicMock(return_value=True),
     )
-
     mocker.patch(
+        "freqtrade.plugins.pairlist.MarketCapPairList.FtCoinGeckoApi.get_coins_categories_list",
+        return_value=[
+            {"category_id": "layer-1"},
+            {"category_id": "protocol"},
+            {"category_id": "defi"},
+        ],
+    )
+
+    gcm_mock = mocker.patch(
         "freqtrade.plugins.pairlist.MarketCapPairList.FtCoinGeckoApi.get_coins_markets",
         return_value=test_value,
     )
@@ -2314,6 +2904,15 @@ def test_MarketCapPairList_filter(
 
     pm = PairListManager(exchange, default_conf_usdt)
     pm.refresh_pairlist()
+    if isinstance(coin_market_calls, int):
+        assert gcm_mock.call_count == coin_market_calls
+    else:
+        assert gcm_mock.call_count == len(coin_market_calls)
+        for call in coin_market_calls:
+            assert any(
+                "category" in c.kwargs and c.kwargs["category"] == call
+                for c in gcm_mock.call_args_list
+            )
 
     assert pm.whitelist == result
 
@@ -2356,7 +2955,7 @@ def test_MarketCapPairList_timing(mocker, default_conf_usdt, markets, time_machi
     pm = PairListManager(exchange, default_conf_usdt)
     markets_mock.reset_mock()
     pm.refresh_pairlist()
-    assert markets_mock.call_count == 3
+    assert markets_mock.call_count == 4
     markets_mock.reset_mock()
 
     time_machine.move_to(start_dt + timedelta(hours=20))
@@ -2368,20 +2967,508 @@ def test_MarketCapPairList_timing(mocker, default_conf_usdt, markets, time_machi
     time_machine.move_to(start_dt + timedelta(days=2))
     pm.refresh_pairlist()
     # No longer cached pairlist ...
-    assert markets_mock.call_count == 3
+    assert markets_mock.call_count == 4
 
 
-def test_MarketCapPairList_exceptions(mocker, default_conf_usdt):
+def test_MarketCapPairList_1000_K_fillup(mocker, default_conf_usdt, markets, time_machine):
+    test_value = [
+        {"symbol": "btc"},
+        {"symbol": "eth"},
+        {"symbol": "usdt"},
+        {"symbol": "bnb"},
+        {"symbol": "sol"},
+        {"symbol": "xrp"},
+        {"symbol": "usdc"},
+        {"symbol": "steth"},
+        {"symbol": "ada"},
+        {"symbol": "avax"},
+    ]
+
+    default_conf_usdt["trading_mode"] = "spot"
+    default_conf_usdt["exchange"]["pair_whitelist"] = []
+    default_conf_usdt["pairlists"] = [{"method": "MarketCapPairList", "number_assets": 3}]
+    markets["1000ETH/USDT"] = markets["ETH/USDT"]
+    markets["KXRP/USDT"] = markets["XRP/USDT"]
+    del markets["ETH/USDT"]
+    del markets["XRP/USDT"]
+
+    markets_mock = MagicMock(return_value=markets)
+    mocker.patch.multiple(
+        EXMS,
+        get_markets=markets_mock,
+        exchange_has=MagicMock(return_value=True),
+    )
+
+    mocker.patch(
+        "freqtrade.plugins.pairlist.MarketCapPairList.FtCoinGeckoApi.get_coins_markets",
+        return_value=test_value,
+    )
+
+    start_dt = dt_now()
+
+    exchange = get_patched_exchange(mocker, default_conf_usdt)
+    time_machine.move_to(start_dt)
+
+    pm = PairListManager(exchange, default_conf_usdt)
+    markets_mock.reset_mock()
+    pm.refresh_pairlist()
+    assert pm.whitelist == ["BTC/USDT", "1000ETH/USDT", "KXRP/USDT"]
+
+
+def test_MarketCapPairList_filter_special_no_pair_from_coingecko(
+    mocker,
+    default_conf_usdt,
+    markets,
+):
+    default_conf_usdt["pairlists"] = [{"method": "MarketCapPairList", "number_assets": 2}]
+
+    mocker.patch.multiple(
+        EXMS,
+        markets=PropertyMock(return_value=markets),
+        exchange_has=MagicMock(return_value=True),
+    )
+
+    # Simulate no pair returned from coingecko
+    gcm_mock = mocker.patch(
+        "freqtrade.plugins.pairlist.MarketCapPairList.FtCoinGeckoApi.get_coins_markets",
+        return_value=[],
+    )
+
+    exchange = get_patched_exchange(mocker, default_conf_usdt)
+
+    pm = PairListManager(exchange, default_conf_usdt)
+    pm.refresh_pairlist()
+    assert gcm_mock.call_count == 1
+    assert pm.whitelist == []
+
+
+@pytest.mark.parametrize(
+    "mode",
+    [
+        pytest.param("whitelits", id="typo"),
+        pytest.param("WHITELIST", id="uppercase"),
+        pytest.param("", id="empty"),
+        pytest.param(None, id="null"),
+        pytest.param(True, id="true"),
+        pytest.param(False, id="false"),
+        pytest.param(0, id="integer"),
+        pytest.param(1.5, id="float"),
+        pytest.param([], id="list"),
+        pytest.param({}, id="object"),
+    ],
+)
+def test_MarketCapPairList_invalid_mode(mocker, default_conf_usdt, mode):
+    default_conf_usdt["pairlists"] = [
+        {
+            "method": "MarketCapPairList",
+            "number_assets": 2,
+            "mode": mode,
+            "categories": ["layer-1"],
+        }
+    ]
+    exchange = get_patched_exchange(mocker, default_conf_usdt)
+    categories_mock = mocker.patch(
+        "freqtrade.plugins.pairlist.MarketCapPairList.FtCoinGeckoApi.get_coins_categories_list",
+        return_value=[{"category_id": "layer-1"}],
+    )
+
+    with pytest.raises(
+        OperationalException,
+        match=r"^MarketCapPairList: `mode` not configured correctly "
+        r"\(got `.*`\)\. "
+        r"Supported values are `whitelist` and `blacklist`\.",
+    ):
+        PairListManager(exchange, default_conf_usdt)
+
+    categories_mock.assert_not_called()
+
+
+def test_MarketCapPairList_exceptions(mocker, default_conf_usdt, caplog):
     exchange = get_patched_exchange(mocker, default_conf_usdt)
     default_conf_usdt["pairlists"] = [{"method": "MarketCapPairList"}]
-    with pytest.raises(OperationalException, match=r"`number_assets` not specified.*"):
+    with pytest.raises(
+        OperationalException, match=r"^MarketCapPairList: `number_assets` not specified.*"
+    ):
         # No number_assets
         PairListManager(exchange, default_conf_usdt)
 
     default_conf_usdt["pairlists"] = [
-        {"method": "MarketCapPairList", "number_assets": 20, "max_rank": 260}
+        {"method": "MarketCapPairList", "number_assets": 20, "max_rank": 500}
+    ]
+    with caplog.at_level(logging.WARNING):
+        PairListManager(exchange, default_conf_usdt)
+    assert log_has_re("The max rank you have set \\(500\\) is quite high", caplog)
+    # Test invalid coinmarkets list
+    mocker.patch(
+        "freqtrade.plugins.pairlist.MarketCapPairList.FtCoinGeckoApi.get_coins_categories_list",
+        return_value=[
+            {"category_id": "layer-1"},
+            {"category_id": "protocol"},
+            {"category_id": "defi"},
+        ],
+    )
+    default_conf_usdt["pairlists"] = [
+        {
+            "method": "MarketCapPairList",
+            "number_assets": 20,
+            "categories": ["layer-1", "defi", "layer250"],
+        }
     ]
     with pytest.raises(
-        OperationalException, match="This filter only support marketcap rank up to 250."
+        OperationalException,
+        match=r"^MarketCapPairList: Category layer250 not in coingecko category list\.",
     ):
         PairListManager(exchange, default_conf_usdt)
+
+
+@pytest.mark.parametrize(
+    "pairlists,trade_mode,result",
+    [
+        (
+            [
+                # Spot pairs that exist on both markets
+                {"method": "StaticPairList", "allow_inactive": True},
+                {"method": "CrossMarketPairList", "pairs_exist_on": "both_markets"},
+            ],
+            "spot",
+            ["ETH/USDT"],
+        ),
+        (
+            [
+                # Spot pairs that exist only on spot market
+                {"method": "StaticPairList", "allow_inactive": True},
+                {"method": "CrossMarketPairList", "pairs_exist_on": "current_market_only"},
+            ],
+            "spot",
+            ["LTC/USDT", "XRP/USDT", "NEO/USDT", "TKN/USDT", "BTC/USDT"],
+        ),
+        (
+            [
+                # Futures pairs that exist on both markets
+                {"method": "StaticPairList", "allow_inactive": True},
+                {"method": "CrossMarketPairList", "pairs_exist_on": "both_markets"},
+            ],
+            "futures",
+            ["ETH/USDT:USDT"],
+        ),
+        (
+            [
+                # Futures pairs that exist only on futures market
+                {"method": "StaticPairList", "allow_inactive": True},
+                {"method": "CrossMarketPairList", "pairs_exist_on": "current_market_only"},
+            ],
+            "futures",
+            ["ADA/USDT:USDT"],
+        ),
+        (
+            [
+                # CrossMarketPairList as generator, spot market, pairs that exist on both markets
+                {"method": "CrossMarketPairList", "pairs_exist_on": "both_markets"},
+            ],
+            "spot",
+            ["ETH/USDT"],
+        ),
+        (
+            [
+                # CrossMarketPairList as generator, spot pairs that exist only on spot market
+                {"method": "CrossMarketPairList", "pairs_exist_on": "current_market_only"},
+            ],
+            "spot",
+            ["BTC/USDT", "XRP/USDT", "NEO/USDT", "TKN/USDT"],
+        ),
+        (
+            [
+                # CrossMarketPairList as generator, futures pairs that exist on both markets
+                {"method": "CrossMarketPairList", "pairs_exist_on": "both_markets"},
+            ],
+            "futures",
+            ["ETH/USDT:USDT"],
+        ),
+        (
+            [
+                # CrossMarketPairList as generator, futures pairs that exist only on futures market
+                {"method": "CrossMarketPairList", "pairs_exist_on": "current_market_only"},
+            ],
+            "futures",
+            ["ADA/USDT:USDT"],
+        ),
+    ],
+)
+def test_CrossMarketPairlist_filter(
+    mocker, default_conf_usdt, trade_mode, markets, pairlists, result
+):
+    default_conf_usdt["trading_mode"] = trade_mode
+    if trade_mode == "spot":
+        default_conf_usdt["exchange"]["pair_whitelist"].extend(["BTC/USDT", "ETC/USDT", "ADA/USDT"])
+    else:
+        default_conf_usdt["exchange"]["pair_whitelist"] = [
+            "BTC/USDT:USDT",
+            "ETH/USDT:USDT",
+            "ETC/USDT:USDT",
+            "ADA/USDT:USDT",
+        ]
+    default_conf_usdt["pairlists"] = pairlists
+    mocker.patch.multiple(
+        EXMS,
+        markets=PropertyMock(return_value=markets),
+        exchange_has=MagicMock(return_value=True),
+    )
+
+    exchange = get_patched_exchange(mocker, default_conf_usdt)
+
+    pm = PairListManager(exchange, default_conf_usdt)
+    pm.refresh_pairlist()
+
+    assert pm.whitelist == result
+
+
+@pytest.mark.parametrize(
+    "pairs_exist_on",
+    [
+        pytest.param("both_market", id="typo"),
+        pytest.param("BOTH_MARKETS", id="uppercase"),
+        pytest.param("", id="empty"),
+        pytest.param(None, id="null"),
+        pytest.param(True, id="true"),
+        pytest.param(False, id="false"),
+        pytest.param(0, id="integer"),
+        pytest.param(1.5, id="float"),
+        pytest.param([], id="list"),
+        pytest.param({}, id="object"),
+    ],
+)
+def test_CrossMarketPairList_invalid_pairs_exist_on(mocker, default_conf_usdt, pairs_exist_on):
+    default_conf_usdt["pairlists"] = [
+        {"method": "CrossMarketPairList", "pairs_exist_on": pairs_exist_on}
+    ]
+    exchange = get_patched_exchange(mocker, default_conf_usdt)
+
+    with pytest.raises(
+        OperationalException,
+        match=r"^CrossMarketPairList: `pairs_exist_on` not configured correctly "
+        r"\(got `.*`\)\. "
+        r"Supported values are `current_market_only` and `both_markets`\.",
+    ):
+        PairListManager(exchange, default_conf_usdt)
+
+
+def test_CrossMarketPairlist_gen_pairlist_uses_cache(mocker, default_conf_usdt, markets):
+    default_conf_usdt["trading_mode"] = "spot"
+    default_conf_usdt["pairlists"] = [
+        {"method": "CrossMarketPairList", "pairs_exist_on": "both_markets"}
+    ]
+
+    mocker.patch.multiple(
+        EXMS,
+        markets=PropertyMock(return_value=markets),
+        exchange_has=MagicMock(return_value=True),
+    )
+
+    exchange = get_patched_exchange(mocker, default_conf_usdt)
+    pm = PairListManager(exchange, default_conf_usdt)
+    pl = pm._pairlist_handlers[0]
+
+    pl._pair_cache["pairlist"] = ["ETH/USDT", "ADA/USDT"]
+    pl._exchange.get_markets = MagicMock(
+        side_effect=AssertionError("get_markets should not be called")
+    )
+
+    result = pl.gen_pairlist({})
+
+    assert result == ["ETH/USDT", "ADA/USDT"]
+    # Make sure the returned list is a copy, not the cached one
+    assert result is not pl._pair_cache["pairlist"]
+    result.append("BTC/USDT")
+    # Make sure the cache is not modified
+    assert pl._pair_cache["pairlist"] == ["ETH/USDT", "ADA/USDT"]
+
+
+def test_CrossMarketPairList_breaks_prefix_loop_on_match(mocker, default_conf_usdt, markets):
+    default_conf_usdt["trading_mode"] = "spot"
+    default_conf_usdt["pairlists"] = [
+        {"method": "CrossMarketPairList", "pairs_exist_on": "both_markets"}
+    ]
+
+    mocker.patch.multiple(
+        EXMS,
+        markets=PropertyMock(return_value=markets),
+        exchange_has=MagicMock(return_value=True),
+    )
+
+    exchange = get_patched_exchange(mocker, default_conf_usdt)
+    pm = PairListManager(exchange, default_conf_usdt)
+    pl = pm._pairlist_handlers[0]
+
+    # Force base lookup path
+    mocker.patch.object(pl, "get_base_list", return_value=["1000PEPE"])
+    mocker.patch.object(pl._exchange, "get_pair_base_currency", return_value="PEPE")
+
+    def prefix_generator():
+        yield "1000"  # first prefix => match via "1000PEPE"
+        raise AssertionError("Prefix loop did not break after match")
+
+    mocker.patch(
+        "freqtrade.plugins.pairlist.CrossMarketPairList.PairPrefixes",
+        new=prefix_generator(),
+    )
+
+    result = pl.filter_pairlist(["PEPE/USDT"], {})
+    assert result == ["PEPE/USDT"]
+
+
+def test_CrossMarketPairList_breaks_prefix_loop_on_delayed_match(
+    mocker, default_conf_usdt, markets
+):
+    default_conf_usdt["trading_mode"] = "spot"
+    default_conf_usdt["pairlists"] = [
+        {"method": "CrossMarketPairList", "pairs_exist_on": "both_markets"}
+    ]
+
+    mocker.patch.multiple(
+        EXMS,
+        markets=PropertyMock(return_value=markets),
+        exchange_has=MagicMock(return_value=True),
+    )
+
+    exchange = get_patched_exchange(mocker, default_conf_usdt)
+    pm = PairListManager(exchange, default_conf_usdt)
+    pl = pm._pairlist_handlers[0]
+
+    # Force second matching path: base startswith prefix and removeprefix() matches bases.
+    mocker.patch.object(pl, "get_base_list", return_value=["PEPE"])
+    mocker.patch.object(pl._exchange, "get_pair_base_currency", return_value="1000PEPE")
+
+    def prefix_generator():
+        yield "X"  # no match, loop should continue
+        yield "1000"  # second path should match via removeprefix -> PEPE and break
+        raise AssertionError("Prefix loop did not break after delayed match")
+
+    mocker.patch(
+        "freqtrade.plugins.pairlist.CrossMarketPairList.PairPrefixes",
+        new=prefix_generator(),
+    )
+
+    result = pl.filter_pairlist(["1000PEPE/USDT"], {})
+    assert result == ["1000PEPE/USDT"]
+
+
+@pytest.mark.parametrize(
+    "pairlists,expected_error,expected_warning",
+    [
+        (
+            [{"method": "StaticPairList"}],
+            None,  # Error
+            None,  # Warning
+        ),
+        (
+            [{"method": "VolumePairList", "number_assets": 10}],
+            "VolumePairList",  # Error
+            None,  # Warning
+        ),
+        (
+            [{"method": "MarketCapPairList", "number_assets": 10}],
+            None,  # Error
+            r"MarketCapPairList.*lookahead.*",  # Warning
+        ),
+        (
+            [{"method": "StaticPairList"}, {"method": "FullTradesFilter"}],
+            None,  # Error
+            r"FullTradesFilter do not generate.*",  # Warning
+        ),
+        (  # combi, fails and warns
+            [
+                {"method": "VolumePairList", "number_assets": 10},
+                {"method": "MarketCapPairList", "number_assets": 10},
+            ],
+            "VolumePairList",  # Error
+            r"MarketCapPairList.*lookahead.*",  # Warning
+        ),
+    ],
+)
+def test_backtesting_modes(
+    mocker, default_conf_usdt, pairlists, expected_error, expected_warning, caplog, markets, tickers
+):
+    default_conf_usdt["runmode"] = "dry_run"
+    default_conf_usdt["pairlists"] = pairlists
+
+    mocker.patch.multiple(
+        EXMS,
+        markets=PropertyMock(return_value=markets),
+        exchange_has=MagicMock(return_value=True),
+        get_tickers=tickers,
+    )
+    exchange = get_patched_exchange(mocker, default_conf_usdt)
+
+    # Dry run mode - works always
+    PairListManager(exchange, default_conf_usdt)
+
+    default_conf_usdt["runmode"] = "backtest"
+    if expected_error:
+        with pytest.raises(OperationalException, match=f"Pairlist Handlers {expected_error}.*"):
+            PairListManager(exchange, default_conf_usdt)
+
+    if not expected_error:
+        PairListManager(exchange, default_conf_usdt)
+
+    if expected_warning:
+        assert log_has_re(f"Pairlist Handlers {expected_warning}", caplog)
+
+
+def test_DelistFilter_error(whitelist_conf) -> None:
+    whitelist_conf["pairlists"] = [{"method": "StaticPairList"}, {"method": "DelistFilter"}]
+    exchange_mock = MagicMock()
+    exchange_mock.get_option = MagicMock(return_value=False)
+    with pytest.raises(
+        OperationalException,
+        match=r"DelistFilter doesn't support .* in .* mode\.",
+    ):
+        PairListManager(exchange_mock, whitelist_conf, MagicMock())
+
+
+@pytest.mark.usefixtures("init_persistence")
+def test_DelistFilter(mocker, default_conf_usdt, time_machine, caplog) -> None:
+    default_conf_usdt["exchange"]["pair_whitelist"] = [
+        "ETH/USDT",
+        "XRP/USDT",
+        "BTC/USDT",
+        "NEO/USDT",
+    ]
+    default_conf_usdt["pairlists"] = [
+        {"method": "StaticPairList"},
+        {"method": "DelistFilter", "max_days_from_now": 3},
+    ]
+    default_conf_usdt["max_open_trades"] = -1
+    exchange = get_patched_exchange(mocker, default_conf_usdt)
+
+    def delist_mock(pair: str):
+        mock_delist = {
+            "XRP/USDT": dt_utc(2025, 9, 1) + timedelta(days=1),  # Delisting in 1 day
+            "NEO/USDT": dt_utc(2025, 9, 1) + timedelta(days=5, hours=2),  # Delisting in 5 days
+        }
+        return mock_delist.get(pair, None)
+
+    time_machine.move_to("2025-09-01 01:00:00 +00:00", tick=False)
+
+    mocker.patch.object(exchange, "check_delisting_time", delist_mock)
+    pm = PairListManager(exchange, default_conf_usdt)
+    pm.refresh_pairlist()
+    assert pm.whitelist == ["ETH/USDT", "BTC/USDT", "NEO/USDT"]
+    assert log_has(
+        "Removed XRP/USDT from whitelist, because it will be delisted on 2025-09-02 00:00:00.",
+        caplog,
+    )
+    # NEO is kept initially as delisting is in 5 days, but config is 3 days
+
+    time_machine.move_to("2025-09-03 01:00:00 +00:00", tick=False)
+    pm.refresh_pairlist()
+    assert pm.whitelist == ["ETH/USDT", "BTC/USDT", "NEO/USDT"]
+    # NEO not removed yet, expiry falls into the window 1 hour later
+
+    time_machine.move_to("2025-09-03 02:00:00 +00:00", tick=False)
+    pm.refresh_pairlist()
+    assert pm.whitelist == ["ETH/USDT", "BTC/USDT"]
+
+    assert log_has(
+        "Removed NEO/USDT from whitelist, because it will be delisted on 2025-09-06 02:00:00.",
+        caplog,
+    )

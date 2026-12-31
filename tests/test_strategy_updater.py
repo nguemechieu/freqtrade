@@ -2,18 +2,11 @@
 
 import re
 import shutil
-import sys
 from pathlib import Path
-
-import pytest
 
 from freqtrade.commands.strategy_utils_commands import start_strategy_update
 from freqtrade.strategy.strategyupdater import StrategyUpdater
 from tests.conftest import get_args
-
-
-if sys.version_info < (3, 9):
-    pytest.skip("StrategyUpdater is not compatible with Python 3.8", allow_module_level=True)
 
 
 def test_strategy_updater_start(user_dir, capsys) -> None:
@@ -22,7 +15,7 @@ def test_strategy_updater_start(user_dir, capsys) -> None:
     tmpdirp = Path(user_dir) / "strategies"
     tmpdirp.mkdir(parents=True, exist_ok=True)
     shutil.copy(teststrats / "strategy_test_v2.py", tmpdirp)
-    old_code = (teststrats / "strategy_test_v2.py").read_text()
+    old_code = (teststrats / "strategy_test_v2.py").read_text(encoding="utf-8")
 
     args = ["strategy-updater", "--userdir", str(user_dir), "--strategy-list", "StrategyTestV2"]
     pargs = get_args(args)
@@ -36,7 +29,7 @@ def test_strategy_updater_start(user_dir, capsys) -> None:
     # updated file exists
     new_file = tmpdirp / "strategy_test_v2.py"
     assert new_file.exists()
-    new_code = new_file.read_text()
+    new_code = new_file.read_text(encoding="utf-8")
     assert "INTERFACE_VERSION = 3" in new_code
     assert "INTERFACE_VERSION = 2" in old_code
     captured = capsys.readouterr()
@@ -49,8 +42,10 @@ def test_strategy_updater_methods(default_conf, caplog) -> None:
     instance_strategy_updater = StrategyUpdater()
     modified_code1 = instance_strategy_updater.update_code(
         """
+import numpy as np
 class testClass(IStrategy):
     def populate_buy_trend():
+        some_variable = np.NaN
         pass
     def populate_sell_trend():
         pass
@@ -69,6 +64,7 @@ class testClass(IStrategy):
     assert "check_exit_timeout" in modified_code1
     assert "custom_exit" in modified_code1
     assert "INTERFACE_VERSION = 3" in modified_code1
+    assert "np.nan" in modified_code1
 
 
 def test_strategy_updater_params(default_conf, caplog) -> None:
@@ -201,7 +197,7 @@ def test_strategy_updater_comments(default_conf, caplog) -> None:
 # This is the 1st comment
 import talib.abstract as ta
 # This is the 2nd comment
-import freqtrade.vendor.qtpylib.indicators as qtpylib
+from technical import qtpylib
 
 
 class someStrategy(IStrategy):

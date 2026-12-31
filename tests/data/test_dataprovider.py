@@ -1,4 +1,4 @@
-from datetime import datetime, timezone
+from datetime import UTC, datetime, timedelta
 from unittest.mock import MagicMock
 
 import pytest
@@ -8,7 +8,8 @@ from freqtrade.data.dataprovider import DataProvider
 from freqtrade.enums import CandleType, RunMode
 from freqtrade.exceptions import ExchangeError, OperationalException
 from freqtrade.plugins.pairlistmanager import PairListManager
-from tests.conftest import EXMS, generate_test_data, get_patched_exchange
+from freqtrade.util import dt_ts, dt_utc
+from tests.conftest import EXMS, generate_test_data, get_patched_exchange, log_has_re
 
 
 @pytest.mark.parametrize(
@@ -62,12 +63,83 @@ def test_historic_ohlcv(mocker, default_conf, ohlcv_history):
     assert historymock.call_args_list[0][1]["timeframe"] == "5m"
 
 
+def test_historic_ohlcv_download_history(mocker, default_conf, time_machine):
+    time_machine.move_to("2024-02-01 00:00:00 +00:00", tick=False)
+    load_mock = mocker.patch("freqtrade.data.dataprovider.load_pair_history")
+    default_conf["startup_candle_count"] = 10
+
+    dp = DataProvider(default_conf, None, download_history=True)
+    with pytest.raises(OperationalException, match=r"Exchange is not available to DataProvider\."):
+        dp.historic_ohlcv("UNITTEST/BTC", "1h")
+
+    exchange = get_patched_exchange(mocker, default_conf)
+    gho = mocker.patch.object(
+        exchange, "get_historic_ohlcv", return_value=generate_test_data("1h", 100, "2024-01-01")
+    )
+    # No start date - last 30 days, plus startup candles
+    dp = DataProvider(default_conf, exchange, download_history=True)
+    data = dp.historic_ohlcv("UNITTEST/BTC", "1h")
+    assert len(data) == 100
+    assert load_mock.call_count == 0
+    assert gho.call_count == 1
+    assert gho.call_args.kwargs["since_ms"] == dt_ts(
+        datetime(2024, 1, 2, tzinfo=UTC) - timedelta(hours=10)
+    )
+    assert gho.call_args.kwargs["until_ms"] is None
+    assert gho.call_args.kwargs["candle_type"] == CandleType.SPOT
+
+    # Cached - no second download
+    dp.historic_ohlcv("UNITTEST/BTC", "1h")
+    assert gho.call_count == 1
+
+    # With timerange - startup candles subtracted, candles after the stop date are removed
+    gho.reset_mock()
+    default_conf["timerange"] = "20240101-20240102"
+    dp = DataProvider(default_conf, exchange, download_history=True)
+    data = dp.historic_ohlcv("UNITTEST/BTC", "1h")
+    assert gho.call_args.kwargs["since_ms"] == dt_ts(
+        datetime(2024, 1, 1, tzinfo=UTC) - timedelta(hours=10)
+    )
+    assert gho.call_args.kwargs["until_ms"] == dt_ts(datetime(2024, 1, 2, tzinfo=UTC))
+    assert data["date"].max() == datetime(2024, 1, 2, tzinfo=UTC)
+    assert len(data) == 25
+
+
+def test_historic_trades(mocker, default_conf, trades_history_df):
+    historymock = MagicMock(return_value=trades_history_df)
+    mocker.patch(
+        "freqtrade.data.history.datahandlers.featherdatahandler.FeatherDataHandler._trades_load",
+        historymock,
+    )
+
+    dp = DataProvider(default_conf, None)
+    # Live mode..
+    with pytest.raises(OperationalException, match=r"Exchange is not available to DataProvider\."):
+        dp.trades("UNITTEST/BTC", "5m")
+
+    exchange = get_patched_exchange(mocker, default_conf)
+    dp = DataProvider(default_conf, exchange)
+    data = dp.trades("UNITTEST/BTC", "5m")
+
+    assert isinstance(data, DataFrame)
+    assert len(data) == 0
+
+    # Switch to backtest mode
+    default_conf["runmode"] = RunMode.BACKTEST
+    default_conf["dataformat_trades"] = "feather"
+    exchange = get_patched_exchange(mocker, default_conf)
+    dp = DataProvider(default_conf, exchange)
+    data = dp.trades("UNITTEST/BTC", "5m")
+    assert isinstance(data, DataFrame)
+    assert len(data) == len(trades_history_df)
+
+
 def test_historic_ohlcv_dataformat(mocker, default_conf, ohlcv_history):
-    hdf5loadmock = MagicMock(return_value=ohlcv_history)
+    parquetloadmock = MagicMock(return_value=ohlcv_history)
     featherloadmock = MagicMock(return_value=ohlcv_history)
     mocker.patch(
-        "freqtrade.data.history.datahandlers.hdf5datahandler.HDF5DataHandler._ohlcv_load",
-        hdf5loadmock,
+        "freqtrade.data.history.datahandlers.parquetdatahandler.ParquetDataHandler._ohlcv_load",
+        parquetloadmock,
     )
     mocker.patch(
         "freqtrade.data.history.datahandlers.featherdatahandler.FeatherDataHandler._ohlcv_load",
@@ -79,17 +151,17 @@ def test_historic_ohlcv_dataformat(mocker, default_conf, ohlcv_history):
     dp = DataProvider(default_conf, exchange)
     data = dp.historic_ohlcv("UNITTEST/BTC", "5m")
     assert isinstance(data, DataFrame)
-    hdf5loadmock.assert_not_called()
+    parquetloadmock.assert_not_called()
     featherloadmock.assert_called_once()
 
-    # Switching to dataformat hdf5
-    hdf5loadmock.reset_mock()
+    # Switching to dataformat parquet
+    parquetloadmock.reset_mock()
     featherloadmock.reset_mock()
-    default_conf["dataformat_ohlcv"] = "hdf5"
+    default_conf["dataformat_ohlcv"] = "parquet"
     dp = DataProvider(default_conf, exchange)
     data = dp.historic_ohlcv("UNITTEST/BTC", "5m")
     assert isinstance(data, DataFrame)
-    hdf5loadmock.assert_called_once()
+    parquetloadmock.assert_called_once()
     featherloadmock.assert_not_called()
 
 
@@ -155,6 +227,36 @@ def test_get_pair_dataframe(mocker, default_conf, ohlcv_history, candle_type):
     assert len(df) == 2  # ohlcv_history is limited to 2 rows now
 
 
+def test_get_pair_dataframe_funding_rate(mocker, default_conf, ohlcv_history, caplog):
+    default_conf["runmode"] = RunMode.DRY_RUN
+    timeframe = "1h"
+    exchange = get_patched_exchange(mocker, default_conf)
+    candletype = CandleType.FUNDING_RATE
+    # Funding rate data carries a single value, plus "open" as backwards-compat alias
+    funding_history = DataFrame(
+        {
+            "date": ohlcv_history["date"],
+            "funding_rate": ohlcv_history["open"],
+            "open": ohlcv_history["open"],
+        }
+    )
+    exchange._klines[("XRP/BTC", timeframe, candletype)] = funding_history
+    exchange._klines[("UNITTEST/BTC", timeframe, candletype)] = funding_history
+
+    dp = DataProvider(default_conf, exchange)
+    assert dp.runmode == RunMode.DRY_RUN
+    res = dp.get_pair_dataframe("UNITTEST/BTC", timeframe, candle_type="funding_rate")
+    assert funding_history.equals(res)
+    assert list(res.columns) == ["date", "funding_rate", "open"]
+    msg = r".*funding rate timeframe not matching"
+    assert not log_has_re(msg, caplog)
+
+    assert funding_history.equals(
+        dp.get_pair_dataframe("UNITTEST/BTC", "5h", candle_type="funding_rate")
+    )
+    assert log_has_re(msg, caplog)
+
+
 def test_available_pairs(mocker, default_conf, ohlcv_history):
     exchange = get_patched_exchange(mocker, default_conf)
     timeframe = default_conf["timeframe"]
@@ -193,8 +295,8 @@ def test_get_producer_df(default_conf):
     timeframe = default_conf["timeframe"]
     candle_type = CandleType.SPOT
 
-    empty_la = datetime.fromtimestamp(0, tz=timezone.utc)
-    now = datetime.now(timezone.utc)
+    empty_la = datetime.fromtimestamp(0, tz=UTC)
+    now = datetime.now(UTC)
 
     # no data has been added, any request should return an empty dataframe
     dataframe, la = dataprovider.get_producer_df(pair, timeframe, candle_type)
@@ -247,10 +349,10 @@ def test_emit_df(mocker, default_conf, ohlcv_history):
 
 
 def test_refresh(mocker, default_conf):
-    refresh_mock = MagicMock()
-    mocker.patch(f"{EXMS}.refresh_latest_ohlcv", refresh_mock)
+    refresh_mock = mocker.patch(f"{EXMS}.refresh_latest_ohlcv")
+    mock_refresh_trades = mocker.patch(f"{EXMS}.refresh_latest_trades")
 
-    exchange = get_patched_exchange(mocker, default_conf, id="binance")
+    exchange = get_patched_exchange(mocker, default_conf, exchange="binance")
     timeframe = default_conf["timeframe"]
     pairs = [("XRP/BTC", timeframe), ("UNITTEST/BTC", timeframe)]
 
@@ -258,7 +360,7 @@ def test_refresh(mocker, default_conf):
 
     dp = DataProvider(default_conf, exchange)
     dp.refresh(pairs)
-
+    assert mock_refresh_trades.call_count == 0
     assert refresh_mock.call_count == 1
     assert len(refresh_mock.call_args[0]) == 1
     assert len(refresh_mock.call_args[0][0]) == len(pairs)
@@ -266,10 +368,19 @@ def test_refresh(mocker, default_conf):
 
     refresh_mock.reset_mock()
     dp.refresh(pairs, pairs_non_trad)
+    assert mock_refresh_trades.call_count == 0
     assert refresh_mock.call_count == 1
     assert len(refresh_mock.call_args[0]) == 1
     assert len(refresh_mock.call_args[0][0]) == len(pairs) + len(pairs_non_trad)
     assert refresh_mock.call_args[0][0] == pairs + pairs_non_trad
+
+    # Test with public trades
+    refresh_mock.reset_mock()
+    refresh_mock.reset_mock()
+    default_conf["exchange"]["use_public_trades"] = True
+    dp.refresh(pairs, pairs_non_trad)
+    assert mock_refresh_trades.call_count == 1
+    assert refresh_mock.call_count == 1
 
 
 def test_orderbook(mocker, default_conf, order_book_l2):
@@ -366,24 +477,24 @@ def test_get_analyzed_dataframe(mocker, default_conf, ohlcv_history):
     dataframe, time = dp.get_analyzed_dataframe("NOTHING/BTC", timeframe)
     assert dataframe.empty
     assert isinstance(time, datetime)
-    assert time == datetime(1970, 1, 1, tzinfo=timezone.utc)
+    assert time == datetime(1970, 1, 1, tzinfo=UTC)
 
     # Test backtest mode
     default_conf["runmode"] = RunMode.BACKTEST
-    dp._set_dataframe_max_index(1)
+    dp._set_dataframe_max_index("XRP/BTC", 1)
     dataframe, time = dp.get_analyzed_dataframe("XRP/BTC", timeframe)
 
     assert len(dataframe) == 1
 
-    dp._set_dataframe_max_index(2)
+    dp._set_dataframe_max_index("XRP/BTC", 2)
     dataframe, time = dp.get_analyzed_dataframe("XRP/BTC", timeframe)
     assert len(dataframe) == 2
 
-    dp._set_dataframe_max_index(3)
+    dp._set_dataframe_max_index("XRP/BTC", 3)
     dataframe, time = dp.get_analyzed_dataframe("XRP/BTC", timeframe)
     assert len(dataframe) == 3
 
-    dp._set_dataframe_max_index(500)
+    dp._set_dataframe_max_index("XRP/BTC", 500)
     dataframe, time = dp.get_analyzed_dataframe("XRP/BTC", timeframe)
     assert len(dataframe) == len(ohlcv_history)
 
@@ -410,6 +521,12 @@ def test_no_exchange_mode(default_conf):
 
     with pytest.raises(OperationalException, match=message):
         dp.available_pairs()
+
+    with pytest.raises(OperationalException, match=message):
+        dp.funding_rate("XRP/USDT:USDT")
+
+    with pytest.raises(OperationalException, match=message):
+        dp.check_delisting("XRP/USDT")
 
 
 def test_dp_send_msg(default_conf):
@@ -440,7 +557,7 @@ def test_dp__add_external_df(default_conf_usdt):
     default_conf_usdt["timeframe"] = timeframe
     dp = DataProvider(default_conf_usdt, None)
     df = generate_test_data(timeframe, 24, "2022-01-01 00:00:00+00:00")
-    last_analyzed = datetime.now(timezone.utc)
+    last_analyzed = datetime.now(UTC)
 
     res = dp._add_external_df("ETH/USDT", df, last_analyzed, timeframe, CandleType.SPOT)
     assert res[0] is False
@@ -574,3 +691,157 @@ def test_dp_get_required_startup(default_conf_usdt):
     assert dp.get_required_startup("5m") == 51880
     assert dp.get_required_startup("1h") == 4360
     assert dp.get_required_startup("1d") == 220
+
+
+def test_check_delisting(mocker, default_conf_usdt):
+    delist_mock = MagicMock(return_value=None)
+    exchange = get_patched_exchange(mocker, default_conf_usdt)
+    mocker.patch.object(exchange, "check_delisting_time", delist_mock)
+    dp = DataProvider(default_conf_usdt, exchange)
+    res = dp.check_delisting("ETH/USDT")
+    assert res is None
+    assert delist_mock.call_count == 1
+
+    delist_mock2 = MagicMock(return_value=dt_utc(2025, 10, 2))
+    mocker.patch.object(exchange, "check_delisting_time", delist_mock2)
+    res = dp.check_delisting("XRP/USDT")
+    assert res == dt_utc(2025, 10, 2)
+
+    assert delist_mock2.call_count == 1
+
+
+def test_get_funding_rate_timeframe(mocker, default_conf_usdt):
+    default_conf_usdt["trading_mode"] = "futures"
+    default_conf_usdt["margin_mode"] = "isolated"
+    exchange = get_patched_exchange(mocker, default_conf_usdt)
+    mock_get_option = mocker.spy(exchange, "get_option")
+    dp = DataProvider(default_conf_usdt, exchange)
+
+    assert dp.get_funding_rate_timeframe() == "1h"
+    mock_get_option.assert_called_once_with("funding_fee_timeframe")
+
+
+def test_get_funding_rate_timeframe_no_exchange(default_conf_usdt):
+    dp = DataProvider(default_conf_usdt, None)
+
+    with pytest.raises(OperationalException, match=r"Exchange is not available to DataProvider."):
+        dp.get_funding_rate_timeframe()
+
+
+def test_historic_ohlcv_informative_exchange(mocker, default_conf, ohlcv_history, tmp_path):
+    historymock = MagicMock(return_value=ohlcv_history)
+    mocker.patch("freqtrade.data.dataprovider.load_pair_history", historymock)
+    default_conf["datadir"] = tmp_path / "binance"
+    default_conf["informative_exchanges"] = {"kraken": {"trading_mode": "futures"}}
+
+    dp = DataProvider(default_conf, None)
+    dp.historic_ohlcv("UNITTEST/BTC", "5m")
+    assert historymock.call_args_list[0][1]["datadir"] == tmp_path / "binance"
+    assert historymock.call_args_list[0][1]["candle_type"] == CandleType.SPOT
+
+    dp._historic_ohlcv("UNITTEST/BTC", "5m", exchange_name="kraken")
+    assert historymock.call_count == 2
+    assert historymock.call_args_list[1][1]["datadir"] == tmp_path / "kraken"
+    # Default candle type follows the informative exchange's trading mode
+    assert historymock.call_args_list[1][1]["candle_type"] == CandleType.FUTURES
+
+    # Cached separately per exchange
+    dp._historic_ohlcv("UNITTEST/BTC", "5m", exchange_name="kraken")
+    dp.historic_ohlcv("UNITTEST/BTC", "5m")
+    assert historymock.call_count == 2
+
+    # Live mode download - uses the informative exchange, not the trading exchange.
+    historymock.reset_mock()
+    exchange = MagicMock()
+    kraken = MagicMock()
+    kraken.get_historic_ohlcv.return_value = ohlcv_history
+    dp = DataProvider(default_conf, exchange, download_history=True)
+    dp._informative_exchanges["kraken"] = kraken
+    data = dp._historic_ohlcv("UNITTEST/BTC", "5m", exchange_name="kraken")
+    assert len(data) == len(ohlcv_history)
+    assert historymock.call_count == 0
+    assert exchange.get_historic_ohlcv.call_count == 0
+    assert kraken.get_historic_ohlcv.call_count == 1
+    assert kraken.get_historic_ohlcv.call_args.kwargs["candle_type"] == CandleType.FUTURES
+
+
+@pytest.mark.parametrize(
+    "settings,trading_mode,margin_mode",
+    [
+        ({}, "futures", "isolated"),
+        ({"trading_mode": "spot", "ccxt_config": {"timeout": 1}}, "spot", ""),
+    ],
+)
+def test_init_informative_exchange(mocker, default_conf_usdt, settings, trading_mode, margin_mode):
+    default_conf_usdt["trading_mode"] = "futures"
+    default_conf_usdt["margin_mode"] = "isolated"
+    default_conf_usdt["dry_run"] = False
+    default_conf_usdt["exchange"]["key"] = "secret_key"
+    default_conf_usdt["informative_exchanges"] = {"kraken": settings}
+    exchange = get_patched_exchange(mocker, default_conf_usdt)
+    informative_exchange = MagicMock()
+    load_mock = mocker.patch(
+        "freqtrade.resolvers.exchange_resolver.ExchangeResolver.load_exchange",
+        return_value=informative_exchange,
+    )
+    dp = DataProvider(default_conf_usdt, exchange)
+
+    assert dp._get_exchange() is exchange
+    assert dp._get_exchange("kraken") is informative_exchange
+    # Created only once
+    assert dp._get_exchange("kraken") is informative_exchange
+    assert load_mock.call_count == 1
+    assert load_mock.call_args.kwargs["validate"] is False
+    informative_exchange.reload_markets.assert_called_once_with(True, load_leverage_tiers=False)
+    assert informative_exchange._set_startup_candle_count.call_count == 1
+
+    conf = load_mock.call_args.args[0]
+    assert conf["dry_run"] is True
+    assert conf["trading_mode"] == trading_mode
+    assert conf["margin_mode"] == margin_mode
+    # Credentials of the trading exchange are not passed on
+    assert conf["exchange"] == {
+        "name": "kraken",
+        **{k: v for k, v in settings.items() if k != "trading_mode"},
+    }
+    # Trading config remains untouched
+    assert default_conf_usdt["dry_run"] is False
+    assert default_conf_usdt["exchange"]["name"] == "binance"
+    assert default_conf_usdt["informative_exchanges"] == {"kraken": settings}
+
+
+def test_refresh_informative_exchanges(mocker, default_conf):
+    refresh_mock = mocker.patch(f"{EXMS}.refresh_latest_ohlcv")
+    exchange = get_patched_exchange(mocker, default_conf)
+    informative_exchange = MagicMock(markets={"BTC/USD": {}, "ETH/USD": {}})
+    dp = DataProvider(default_conf, exchange)
+    dp._informative_exchanges["kraken"] = informative_exchange
+    pairs = [("XRP/BTC", "5m", CandleType.SPOT)]
+
+    dp.refresh(
+        pairs,
+        informative_exchange_pairs={
+            "kraken": [("BTC/USD", "1h", CandleType.SPOT), ("XRP/USD", "1h", CandleType.SPOT)]
+        },
+    )
+    # Trading exchange only refreshes its own pairs
+    refresh_mock.assert_called_once_with(pairs)
+    informative_exchange.reload_markets.assert_called_once_with(load_leverage_tiers=False)
+    # Pairs not available on the informative exchange are skipped
+    informative_exchange.refresh_latest_ohlcv.assert_called_once_with(
+        [("BTC/USD", "1h", CandleType.SPOT)]
+    )
+
+
+def test_dataprovider_close(mocker, default_conf):
+    exchange = get_patched_exchange(mocker, default_conf)
+    close_mock = mocker.patch.object(exchange, "close")
+    informative_exchange = MagicMock()
+    dp = DataProvider(default_conf, exchange)
+    dp._informative_exchanges["kraken"] = informative_exchange
+
+    dp.close()
+    informative_exchange.close.assert_called_once()
+    assert dp._informative_exchanges == {}
+    # The trading exchange is closed by its owner
+    assert close_mock.call_count == 0

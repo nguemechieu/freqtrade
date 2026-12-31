@@ -1,11 +1,10 @@
 import logging
-from typing import Any, Dict
+from typing import Any
 
-from xgboost import XGBRFRegressor
+from xgboost import XGBRegressor
 
 from freqtrade.freqai.base_models.BaseRegressionModel import BaseRegressionModel
 from freqtrade.freqai.data_kitchen import FreqaiDataKitchen
-from freqtrade.freqai.tensorboard import TBCallback
 
 
 logger = logging.getLogger(__name__)
@@ -21,7 +20,7 @@ class XGBoostRFRegressor(BaseRegressionModel):
     top level config.json file.
     """
 
-    def fit(self, data_dictionary: Dict, dk: FreqaiDataKitchen, **kwargs) -> Any:
+    def fit(self, data_dictionary: dict, dk: FreqaiDataKitchen, **kwargs) -> Any:
         """
         User sets up the training and test data to fit their desired model here
         :param data_dictionary: the dictionary holding all data for train, test,
@@ -43,9 +42,25 @@ class XGBoostRFRegressor(BaseRegressionModel):
 
         xgb_model = self.get_init_model(dk.pair)
 
-        model = XGBRFRegressor(**self.model_training_parameters)
+        # Random forest via the plain boosting estimator (XGBRFRegressor is deprecated).
+        # Same defaults as XGBRFRegressor: one boosting round, n_estimators parallel trees.
+        params = {
+            "learning_rate": 1.0,
+            "subsample": 0.8,
+            "colsample_bynode": 0.8,
+            "reg_lambda": 1e-5,
+            **self.model_training_parameters,
+        }
+        params["num_parallel_tree"] = params.pop("n_estimators", None) or 100
+        params["n_estimators"] = 1
+        model = XGBRegressor(**params)
 
-        model.set_params(callbacks=[TBCallback(dk.data_path)])
+        # Callbacks are not supported for random forests, and version 2.1.x started to throw
+        # the following error:
+        # NotImplementedError: `early_stopping_rounds` and `callbacks` are not implemented
+        # for random forest.
+
+        # model.set_params(callbacks=[TBCallback(dk.data_path)])
         model.fit(
             X=X,
             y=y,
@@ -55,6 +70,6 @@ class XGBoostRFRegressor(BaseRegressionModel):
             xgb_model=xgb_model,
         )
         # set the callbacks to empty so that we can serialize to disk later
-        model.set_params(callbacks=[])
+        # model.set_params(callbacks=[])
 
         return model
