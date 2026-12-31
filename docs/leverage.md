@@ -1,8 +1,5 @@
 # Trading with Leverage
 
-!!! Warning "Beta feature"
-    This feature is still in it's testing phase. Should you notice something you think is wrong please let us know via Discord or via Github Issue.
-
 !!! Note "Multiple bots on one account"
     You can't run 2 bots on the same account with leverage. For leveraged / margin trading, freqtrade assumes it's the only user of the account, and all liquidation levels are calculated based on this assumption.
 
@@ -17,7 +14,7 @@ If you already have an existing strategy, please read the [strategy migration gu
 
 ## Shorting
 
-Shorting is not possible when trading with [`trading_mode`](#understand-tradingmode) set to `spot`. To short trade, `trading_mode` must be set to `margin`(currently unavailable) or [`futures`](#futures), with [`margin_mode`](#margin-mode) set to `cross`(currently unavailable) or [`isolated`](#isolated-margin-mode)
+Shorting is not possible when trading with [`trading_mode`](#leverage-trading-modes) set to `spot`. To short trade, `trading_mode` must be set to `margin`(currently unavailable) or [`futures`](#futures), with [`margin_mode`](#margin-mode) set to [`cross`](#cross-margin-mode) or [`isolated`](#isolated-margin-mode)
 
 For a strategy to short, the strategy class must set the class variable `can_short = True`
 
@@ -38,9 +35,9 @@ Regular trading mode (low risk)
 
 ### Leverage trading modes
 
-With leverage, a trader borrows capital from the exchange. The capital must be re-payed fully to the exchange (potentially with interest), and the trader keeps any profits, or pays any losses, from any trades made using the borrowed capital.
+With leverage, a trader borrows capital from the exchange. The capital must be repaid fully to the exchange (potentially with interest), and the trader keeps any profits, or pays any losses, from any trades made using the borrowed capital.
 
-Because the capital must always be re-payed, exchanges will **liquidate** (forcefully sell the traders assets) a trade made using borrowed capital when the total value of assets in the leverage account drops to a certain point (a point where the total value of losses is less than the value of the collateral that the trader actually owns in the leverage account), in order to ensure that the trader has enough capital to pay the borrowed assets back to the exchange. The exchange will also charge a **liquidation fee**, adding to the traders losses.
+Because the capital must always be repaid, exchanges will **liquidate** (forcefully sell the traders assets) a trade made using borrowed capital when the total value of assets in the leverage account drops to a certain point (a point where the total value of losses is less than the value of the collateral that the trader actually owns in the leverage account), in order to ensure that the trader has enough capital to pay the borrowed assets back to the exchange. The exchange will also charge a **liquidation fee**, adding to the traders losses.
 
 For this reason, **DO NOT TRADE WITH LEVERAGE IF YOU DON'T KNOW EXACTLY WHAT YOUR DOING. LEVERAGE TRADING IS HIGH RISK, AND CAN RESULT IN THE VALUE OF YOUR ASSETS DROPPING TO 0 VERY QUICKLY, WITH NO CHANCE OF INCREASING IN VALUE AGAIN.**
 
@@ -55,7 +52,7 @@ Perpetual swaps (also known as Perpetual Futures) are contracts traded at a pric
 In addition to the gains/losses from the change in price of the futures contract, traders also exchange _funding fees_, which are gains/losses worth an amount that is derived from the difference in price between the futures contract and the underlying asset. The difference in price between a futures contract and the underlying asset varies between exchanges.
 
 To trade in futures markets, you'll have to set `trading_mode` to "futures".
-You will also have to pick a "margin mode" (explanation below) - with freqtrade currently only supporting isolated margin.
+You will also have to pick a "margin mode" (explanation below).
 
 ``` json
 "trading_mode": "futures",
@@ -72,7 +69,7 @@ A futures pair will therefore have the naming of `base/quote:settle` (e.g. `ETH/
 On top of `trading_mode` - you will also have to configure your `margin_mode`.
 While freqtrade currently only supports one margin mode, this will change, and by configuring it now you're all set for future updates.
 
-The possible values are: `isolated`, or `cross`(*currently unavailable*).
+The possible values are: `isolated`, or `cross`.
 
 #### Isolated margin mode
 
@@ -82,7 +79,7 @@ Each market(trading pair), keeps collateral in a separate account
 "margin_mode": "isolated"
 ```
 
-#### Cross margin mode (currently unavailable)
+#### Cross margin mode
 
 One account is used to share collateral between markets (trading pairs). Margin is taken from total account balance to avoid liquidation when needed.
 
@@ -91,6 +88,11 @@ One account is used to share collateral between markets (trading pairs). Margin 
 ```
 
 Please read the [exchange specific notes](exchanges.md) for exchanges that support this mode and how they differ.
+
+!!! Warning "Increased risk of liquidation"
+    Cross margin mode increases the risk of full account liquidation, as all trades share the same collateral.
+    A loss on one trade can affect the liquidation price of other trades.  
+    Also, cross-position influence may not be fully simulated in dry-run or backtesting mode.
 
 ## Set leverage to use
 
@@ -120,6 +122,40 @@ Possible values are any floats between 0.0 and 0.99
 
 !!! Danger "A `liquidation_buffer` of 0.0, or a low `liquidation_buffer` is likely to result in liquidations, and liquidation fees"
     Currently Freqtrade is able to calculate liquidation prices, but does not calculate liquidation fees. Setting your `liquidation_buffer` to 0.0, or using a low `liquidation_buffer` could result in your positions being liquidated. Freqtrade does not track liquidation fees, so liquidations will result in inaccurate profit/loss results for your bot. If you use a low `liquidation_buffer`, it is recommended to use `stoploss_on_exchange` if your exchange supports this.
+
+## Liquidation warnings
+
+*Defaults to `0.2`*
+
+`liquidation_warn_ratio` sends a notification once an open position gets close to its [liquidation buffer](#understand-liquidation_buffer) - giving you the chance to react before freqtrade force-closes the position.
+
+!!! Warning "Experimental - best effort only"
+    Liquidation warnings are a new, experimental feature and are sent on a best effort basis. They rely on the liquidation price reported by the exchange (or freqtrade's estimate in dry-run), which is only refreshed periodically. A fast market move, a liquidation stop jumping between two refreshes - which is common in highly leveraged cross margin - or the bot being stopped can all result in a position being force-closed *without* a prior warning.
+
+It is expressed as a fraction of the price move that would use up a position's margin - `100% / leverage`, so a 10% move for a 10x position. With the default of `0.2` a 10x position is warned about once its liquidation stop is less than 2% away (`0.2 * 10%`), a 5x position once it is less than 4% away.
+
+Measuring it this way keeps the setting meaningful regardless of leverage - a plain price distance would trigger at wildly different points for a 2x and a 20x position (and for high leverage, immediately on entry). A freshly opened position reads a little below `1.0`, as the exchange's maintenance margin and `liquidation_buffer` take their share of the move right away - the more so the higher the leverage.
+
+The reference is the liquidation stop described above, which already includes `liquidation_buffer` - not the exchange's raw liquidation price. Set the value to `0` to disable these notifications. The corresponding telegram notification can also be silenced or disabled via [`notification_settings`](telegram-usage.md#control-telegram-noise) (`liquidation_warning`).
+
+To avoid a stream of messages while a position sits close to its stop, a warning for the same position is repeated at most once per day. It is repeated earlier if the remaining distance halves compared to the last warning, and the state is reset once the position recovers to a comfortable distance again. No warning is sent for positions with open, unfilled exit orders.
+
+!!! Warning "Warnings are not a substitute for a stoploss"
+    A liquidation warning is only sent while the bot is running, and reaching it means your regular stoploss did not trigger first. It is a last resort notification, not a risk management tool.
+
+### Cross margin - Liquidation warning
+
+A single, account wide message is sent - all positions share the same collateral, so a loss on one position moves the liquidation stop of every other position closer as well. The message names the position closest to its stop, along with how many positions are currently at risk. It is sent again when a different position becomes the closest one, or when the closest position halves its remaining distance. Each position is still exited individually once it reaches its own liquidation stop.
+
+As the distance is measured from the current price, a stop being pulled closer by losses elsewhere on the account - other positions falling, funding fees, realized losses, a withdrawal, or positions on the same account that this bot does not manage - is picked up the same way as the position itself falling.
+
+Adding collateral to the account moves the liquidation stop away from all positions at once. freqtrade refreshes cross liquidation prices at startup, on every order fill, and twice per hour - so it can take up to 30 minutes until the warning check picks up a changed stop, in either direction.
+
+### Isolated margin - Liquidation warning
+
+Each position is warned about separately.
+
+Be aware that an isolated position's collateral is fixed at the amount committed to it - **adding funds to your account will not move its liquidation stop**. Your options in this case are to reduce or close the position.
 
 ## Unavailable funding rates
 

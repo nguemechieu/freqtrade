@@ -1,153 +1,174 @@
-"""
-Exchange support utils
-"""
-from datetime import datetime, timedelta, timezone
-from math import ceil, floor
-from typing import Any, Dict, List, Optional, Tuple
+"""Exchange support utils"""
+
+import inspect
+from datetime import UTC, datetime, timedelta
+from math import isnan
+from typing import Any
 
 import ccxt
-from ccxt import (DECIMAL_PLACES, ROUND, ROUND_DOWN, ROUND_UP, SIGNIFICANT_DIGITS, TICK_SIZE,
-                  TRUNCATE, decimal_to_precision)
+from ccxt import (
+    DECIMAL_PLACES,
+    ROUND,
+    ROUND_DOWN,
+    ROUND_UP,
+    SIGNIFICANT_DIGITS,
+    TICK_SIZE,
+    TRUNCATE,
+    decimal_to_precision,
+)
 
-from freqtrade.exchange.common import (BAD_EXCHANGES, EXCHANGE_HAS_OPTIONAL, EXCHANGE_HAS_REQUIRED,
-                                       SUPPORTED_EXCHANGES)
-from freqtrade.types import ValidExchangesType
+from freqtrade.exchange.common import (
+    BAD_EXCHANGES,
+    EXCHANGE_HAS_OPTIONAL,
+    EXCHANGE_HAS_OPTIONAL_FUTURES,
+    EXCHANGE_HAS_REQUIRED,
+    MAP_EXCHANGE_CHILDCLASS,
+    SUPPORTED_EXCHANGES,
+)
+from freqtrade.exchange.exchange_types import FtWsEnabled
+from freqtrade.exchange.exchange_utils_timeframe import timeframe_to_minutes, timeframe_to_prev_date
+from freqtrade.ft_types import TradeModeType, ValidExchangesType
 from freqtrade.util import FtPrecise
-from freqtrade.util.datetime_helpers import dt_from_ts, dt_ts
 
 
 CcxtModuleType = Any
 
 
-def is_exchange_known_ccxt(
-        exchange_name: str, ccxt_module: Optional[CcxtModuleType] = None) -> bool:
+def is_exchange_known_ccxt(exchange_name: str, ccxt_module: CcxtModuleType | None = None) -> bool:
     return exchange_name in ccxt_exchanges(ccxt_module)
 
 
-def ccxt_exchanges(ccxt_module: Optional[CcxtModuleType] = None) -> List[str]:
-    """
-    Return the list of all exchanges known to ccxt
-    """
+def ccxt_exchanges(ccxt_module: CcxtModuleType | None = None) -> list[str]:
+    """Return the list of all exchanges known to ccxt"""
     return ccxt_module.exchanges if ccxt_module is not None else ccxt.exchanges
 
 
-def available_exchanges(ccxt_module: Optional[CcxtModuleType] = None) -> List[str]:
-    """
-    Return exchanges available to the bot, i.e. non-bad exchanges in the ccxt list
-    """
+def available_exchanges(ccxt_module: CcxtModuleType | None = None) -> list[str]:
+    """Return exchanges available to the bot, i.e. non-bad exchanges in the ccxt list"""
     exchanges = ccxt_exchanges(ccxt_module)
     return [x for x in exchanges if validate_exchange(x)[0]]
 
 
-def validate_exchange(exchange: str) -> Tuple[bool, str]:
-    ex_mod = getattr(ccxt, exchange.lower())()
-    if not ex_mod or not ex_mod.has:
-        return False, ''
-    missing = [k for k in EXCHANGE_HAS_REQUIRED if ex_mod.has.get(k) is not True]
-    if missing:
-        return False, f"missing: {', '.join(missing)}"
+def _exchange_has_helper(ex_mod: ccxt.Exchange, required: dict[str, list[str]]) -> list[str]:
+    """
+    Checks availability of methods (or their replacement)s in ex_mod.has
+    :param ex_mod: ccxt Exchange module
+    :param required: dict of required methods, with possible replacement methods as list
+    :return: list of missing required methods
+    """
+    return [
+        k
+        for k, v in required.items()
+        if ex_mod.has.get(k) is not True
+        and (len(v) == 0 or not (all(ex_mod.has.get(x) for x in v)))
+    ]
 
-    missing_opt = [k for k in EXCHANGE_HAS_OPTIONAL if not ex_mod.has.get(k)]
+
+def validate_exchange(exchange: str) -> tuple[bool, str, str, ccxt.Exchange | None]:
+    """
+    returns: can_use, reason, exchange_object
+        with Reason including both missing and missing_opt
+    """
+    try:
+        ex_mod = getattr(ccxt.pro, exchange.lower())()
+    except AttributeError:
+        ex_mod = getattr(ccxt.async_support, exchange.lower())()
+
+    if not ex_mod or not ex_mod.has:
+        return False, "", "", None
+
+    result = True
+    reasons = []
+    reasons_fut = ""
+    missing = _exchange_has_helper(ex_mod, EXCHANGE_HAS_REQUIRED)
+    if missing:
+        result = False
+        reasons.append(f"missing: {', '.join(missing)}")
+
+    missing_opt = _exchange_has_helper(ex_mod, EXCHANGE_HAS_OPTIONAL)
+
+    missing_futures = _exchange_has_helper(ex_mod, EXCHANGE_HAS_OPTIONAL_FUTURES)
 
     if exchange.lower() in BAD_EXCHANGES:
-        return False, BAD_EXCHANGES.get(exchange.lower(), '')
-    if missing_opt:
-        return True, f"missing opt: {', '.join(missing_opt)}"
+        result = False
+        reasons.append(BAD_EXCHANGES.get(exchange.lower(), ""))
 
-    return True, ''
+    if missing_opt:
+        reasons.append(f"missing opt: {', '.join(missing_opt)}")
+
+    if missing_futures:
+        reasons_fut = f"missing futures opt: {', '.join(missing_futures)}"
+
+    return result, "; ".join(reasons), reasons_fut, ex_mod
 
 
 def _build_exchange_list_entry(
-        exchange_name: str, exchangeClasses: Dict[str, Any]) -> ValidExchangesType:
-    valid, comment = validate_exchange(exchange_name)
+    exchange_name: str, exchangeClasses: dict[str, Any]
+) -> ValidExchangesType:
+    exchange_name = exchange_name.lower()
+    valid, comment, comment_fut, ex_mod = validate_exchange(exchange_name)
+    mapped_exchange_name = MAP_EXCHANGE_CHILDCLASS.get(exchange_name, exchange_name).lower()
+    is_alias = getattr(ex_mod, "alias", False)
     result: ValidExchangesType = {
-        'name': exchange_name,
-        'valid': valid,
-        'supported': exchange_name.lower() in SUPPORTED_EXCHANGES,
-        'comment': comment,
-        'trade_modes': [{'trading_mode': 'spot', 'margin_mode': ''}],
+        "name": getattr(ex_mod, "name", exchange_name),
+        "classname": exchange_name,
+        "valid": valid,
+        "supported": mapped_exchange_name in SUPPORTED_EXCHANGES and not is_alias,
+        "comment": comment,
+        "comment_futures": comment_fut,
+        "dex": getattr(ex_mod, "dex", False),
+        "is_alias": is_alias,
+        "alias_for": inspect.getmro(ex_mod.__class__)[1]().id
+        if getattr(ex_mod, "alias", False)
+        else None,
+        "trade_modes": [{"trading_mode": "spot", "margin_mode": ""}],
     }
-    if resolved := exchangeClasses.get(exchange_name.lower()):
-        supported_modes = [{'trading_mode': 'spot', 'margin_mode': ''}] + [
-            {'trading_mode': tm.value, 'margin_mode': mm.value}
-            for tm, mm in resolved['class']._supported_trading_mode_margin_pairs
+    if resolved := exchangeClasses.get(mapped_exchange_name):
+        supported_modes: list[TradeModeType] = [
+            {"trading_mode": tm.value, "margin_mode": mm.value}
+            for tm, mm in resolved["class"]._supported_trading_mode_margin_pairs
         ]
-        result.update({
-            'trade_modes': supported_modes,
-        })
+        result.update(
+            {
+                "trade_modes": supported_modes,
+            }
+        )
 
     return result
 
 
-def list_available_exchanges(all_exchanges: bool) -> List[ValidExchangesType]:
-    """
-    :return: List of tuples with exchangename, valid, reason.
-    """
+def list_available_exchanges(all_exchanges: bool) -> list[ValidExchangesType]:
+    """:return: List of tuples with exchangename, valid, reason."""
     exchanges = ccxt_exchanges() if all_exchanges else available_exchanges()
     from freqtrade.resolvers.exchange_resolver import ExchangeResolver
 
-    subclassed = {e['name'].lower(): e for e in ExchangeResolver.search_all_objects({}, False)}
+    subclassed = {e["name"].lower(): e for e in ExchangeResolver.search_all_objects({}, False)}
 
-    exchanges_valid: List[ValidExchangesType] = [
+    exchanges_valid: list[ValidExchangesType] = [
         _build_exchange_list_entry(e, subclassed) for e in exchanges
     ]
 
     return exchanges_valid
 
 
-def timeframe_to_seconds(timeframe: str) -> int:
+def resolve_ws_enabled(enable_ws: bool | FtWsEnabled | dict[str, bool]) -> FtWsEnabled:
     """
-    Translates the timeframe interval value written in the human readable
-    form ('1m', '5m', '1h', '1d', '1w', etc.) to the number
-    of seconds for one timeframe interval.
+    Normalize the config's `enable_ws` setting into a per-stream FtWsEnabled dict.
+    Supports both a plain boolean (historic behavior - enables/disables all streams)
+    and a dict for per-stream control (e.g. `{"ohlcv": true, "orderbook": false}`).
+    Streams omitted from the dict default to enabled (True).
+    :param enable_ws: The raw `exchange.enable_ws` config value.
+    :return: FtWsEnabled dict with explicit `ohlcv` and `orderbook` keys.
     """
-    return ccxt.Exchange.parse_timeframe(timeframe)
+    if isinstance(enable_ws, bool):
+        return {"ohlcv": enable_ws, "orderbook": enable_ws}
+    return {
+        "ohlcv": enable_ws.get("ohlcv", True),
+        "orderbook": enable_ws.get("orderbook", True),
+    }
 
 
-def timeframe_to_minutes(timeframe: str) -> int:
-    """
-    Same as timeframe_to_seconds, but returns minutes.
-    """
-    return ccxt.Exchange.parse_timeframe(timeframe) // 60
-
-
-def timeframe_to_msecs(timeframe: str) -> int:
-    """
-    Same as timeframe_to_seconds, but returns milliseconds.
-    """
-    return ccxt.Exchange.parse_timeframe(timeframe) * 1000
-
-
-def timeframe_to_prev_date(timeframe: str, date: Optional[datetime] = None) -> datetime:
-    """
-    Use Timeframe and determine the candle start date for this date.
-    Does not round when given a candle start date.
-    :param timeframe: timeframe in string format (e.g. "5m")
-    :param date: date to use. Defaults to now(utc)
-    :returns: date of previous candle (with utc timezone)
-    """
-    if not date:
-        date = datetime.now(timezone.utc)
-
-    new_timestamp = ccxt.Exchange.round_timeframe(timeframe, dt_ts(date), ROUND_DOWN) // 1000
-    return dt_from_ts(new_timestamp)
-
-
-def timeframe_to_next_date(timeframe: str, date: Optional[datetime] = None) -> datetime:
-    """
-    Use Timeframe and determine next candle.
-    :param timeframe: timeframe in string format (e.g. "5m")
-    :param date: date to use. Defaults to now(utc)
-    :returns: date of next candle (with utc timezone)
-    """
-    if not date:
-        date = datetime.now(timezone.utc)
-    new_timestamp = ccxt.Exchange.round_timeframe(timeframe, dt_ts(date), ROUND_UP) // 1000
-    return dt_from_ts(new_timestamp)
-
-
-def date_minus_candles(
-        timeframe: str, candle_count: int, date: Optional[datetime] = None) -> datetime:
+def date_minus_candles(timeframe: str, candle_count: int, date: datetime | None = None) -> datetime:
     """
     subtract X candles from a date.
     :param timeframe: timeframe in string format (e.g. "5m")
@@ -156,25 +177,24 @@ def date_minus_candles(
 
     """
     if not date:
-        date = datetime.now(timezone.utc)
+        date = datetime.now(UTC)
 
     tf_min = timeframe_to_minutes(timeframe)
     new_date = timeframe_to_prev_date(timeframe, date) - timedelta(minutes=tf_min * candle_count)
-    return new_date
+    # Monthly/yearly candles vary in length - round again to align with the candle start.
+    return timeframe_to_prev_date(timeframe, new_date)
 
 
-def market_is_active(market: Dict) -> bool:
-    """
-    Return True if the market is active.
-    """
+def market_is_active(market: dict) -> bool:
+    """Return True if the market is active."""
     # "It's active, if the active flag isn't explicitly set to false. If it's missing or
     # true then it's true. If it's undefined, then it's most likely true, but not 100% )"
     # See https://github.com/ccxt/ccxt/issues/4874,
     # https://github.com/ccxt/ccxt/issues/4075#issuecomment-434760520
-    return market.get('active', True) is not False
+    return market.get("active", True) is not False
 
 
-def amount_to_contracts(amount: float, contract_size: Optional[float]) -> float:
+def amount_to_contracts(amount: float, contract_size: float | None) -> float:
     """
     Convert amount to contracts.
     :param amount: amount to convert
@@ -187,7 +207,7 @@ def amount_to_contracts(amount: float, contract_size: Optional[float]) -> float:
         return amount
 
 
-def contracts_to_amount(num_contracts: float, contract_size: Optional[float]) -> float:
+def contracts_to_amount(num_contracts: float, contract_size: float | None) -> float:
     """
     Takes num-contracts and converts it to contract size
     :param num_contracts: number of contracts
@@ -201,8 +221,9 @@ def contracts_to_amount(num_contracts: float, contract_size: Optional[float]) ->
         return num_contracts
 
 
-def amount_to_precision(amount: float, amount_precision: Optional[float],
-                        precisionMode: Optional[int]) -> float:
+def amount_to_precision(
+    amount: float, amount_precision: float | None, precisionMode: int | None
+) -> float:
     """
     Returns the amount to buy or sell to a precision the Exchange accepts
     Re-implementation of ccxt internal methods - ensuring we can test the result is correct
@@ -217,17 +238,24 @@ def amount_to_precision(amount: float, amount_precision: Optional[float],
     if amount_precision is not None and precisionMode is not None:
         precision = int(amount_precision) if precisionMode != TICK_SIZE else amount_precision
         # precision must be an int for non-ticksize inputs.
-        amount = float(decimal_to_precision(amount, rounding_mode=TRUNCATE,
-                                            precision=precision,
-                                            counting_mode=precisionMode,
-                                            ))
+        amount = float(
+            decimal_to_precision(
+                amount,
+                TRUNCATE,  # rounding_mode
+                precision,  # numPrecisionDigits
+                precisionMode,  # counting_mode
+            )
+        )
 
     return amount
 
 
 def amount_to_contract_precision(
-        amount, amount_precision: Optional[float], precisionMode: Optional[int],
-        contract_size: Optional[float]) -> float:
+    amount,
+    amount_precision: float | None,
+    precisionMode: int | None,
+    contract_size: float | None,
+) -> float:
     """
     Returns the amount to buy or sell to a precision the Exchange accepts
     including calculation to and from contracts.
@@ -248,43 +276,26 @@ def amount_to_contract_precision(
     return amount
 
 
-def __price_to_precision_significant_digits(
-    price: float,
-    price_precision: float,
-    *,
-    rounding_mode: int = ROUND,
-) -> float:
+def __round_to_tick(price: float, tick: FtPrecise, rounding_mode: int) -> float:
     """
-    Implementation of ROUND_UP/Round_down for significant digits mode.
+    Round price up or down to a multiple of tick, using string math.
+    Prices already on the tick are returned unchanged.
     """
-    from decimal import ROUND_DOWN as dec_ROUND_DOWN
-    from decimal import ROUND_UP as dec_ROUND_UP
-    from decimal import Decimal
-    dec = Decimal(str(price))
-    string = f'{dec:f}'
-    precision = round(price_precision)
-
-    q = precision - dec.adjusted() - 1
-    sigfig = Decimal('10') ** -q
-    if q < 0:
-        string_to_precision = string[:precision]
-        # string_to_precision is '' when we have zero precision
-        below = sigfig * Decimal(string_to_precision if string_to_precision else '0')
-        above = below + sigfig
-        res = above if rounding_mode == ROUND_UP else below
-        precise = f'{res:f}'
-    else:
-        precise = '{:f}'.format(dec.quantize(
-            sigfig,
-            rounding=dec_ROUND_DOWN if rounding_mode == ROUND_DOWN else dec_ROUND_UP)
-        )
-    return float(precise)
+    price_p = FtPrecise(price)
+    # Python modulo is non-negative for a positive tick - so this works for negative prices, too.
+    missing = price_p % tick
+    if missing == FtPrecise("0"):
+        return price
+    res = price_p - missing
+    if rounding_mode == ROUND_UP:
+        res = res + tick
+    return float(str(res))
 
 
 def price_to_precision(
     price: float,
-    price_precision: Optional[float],
-    precisionMode: Optional[int],
+    price_precision: float | None,
+    precisionMode: int | None,
     *,
     rounding_mode: int = ROUND,
 ) -> float:
@@ -303,40 +314,32 @@ def price_to_precision(
     :param rounding_mode: rounding mode to use. Defaults to ROUND
     :return: price rounded up to the precision the Exchange accepts
     """
-    if price_precision is not None and precisionMode is not None:
+    if price_precision is not None and precisionMode is not None and not isnan(price):
         if rounding_mode not in (ROUND_UP, ROUND_DOWN):
             # Use CCXT code where possible.
-            return float(decimal_to_precision(price, rounding_mode=rounding_mode,
-                                              precision=price_precision,
-                                              counting_mode=precisionMode
-                                              ))
+            return float(
+                decimal_to_precision(
+                    price,
+                    rounding_mode,  # rounding mode
+                    int(price_precision)
+                    if precisionMode != TICK_SIZE
+                    else price_precision,  # numPrecisionDigits
+                    precisionMode,  # counting_mode
+                )
+            )
 
         if precisionMode == TICK_SIZE:
-            precision = FtPrecise(price_precision)
-            price_str = FtPrecise(price)
-            missing = price_str % precision
-            if not missing == FtPrecise("0"):
-                if rounding_mode == ROUND_UP:
-                    res = price_str - missing + precision
-                elif rounding_mode == ROUND_DOWN:
-                    res = price_str - missing
-                return round(float(str(res)), 14)
-            return price
+            return __round_to_tick(price, FtPrecise(price_precision), rounding_mode)
         elif precisionMode == DECIMAL_PLACES:
-
-            ndigits = round(price_precision)
-            ticks = price * (10**ndigits)
-            if rounding_mode == ROUND_UP:
-                return ceil(ticks) / (10**ndigits)
-            if rounding_mode == ROUND_DOWN:
-                return floor(ticks) / (10**ndigits)
-
-            raise ValueError(f"Unknown rounding_mode {rounding_mode}")
+            return __round_to_tick(price, FtPrecise(f"1e{-round(price_precision)}"), rounding_mode)
         elif precisionMode == SIGNIFICANT_DIGITS:
-            if rounding_mode in (ROUND_UP, ROUND_DOWN):
-                return __price_to_precision_significant_digits(
-                    price, price_precision, rounding_mode=rounding_mode
-                )
+            price_p = FtPrecise(price)
+            if price_p.integer == 0:
+                return price
+            # Exponent of the most significant digit
+            exponent = len(str(abs(price_p.integer))) - 1 - price_p.decimals
+            tick = FtPrecise(f"1e{exponent - round(price_precision) + 1}")
+            return __round_to_tick(price, tick, rounding_mode)
 
         raise ValueError(f"Unknown precisionMode {precisionMode}")
     return price

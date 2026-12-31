@@ -1,28 +1,45 @@
 # pragma pylint: disable=missing-docstring, protected-access, invalid-name
 import json
+import re
 import warnings
 from copy import deepcopy
 from pathlib import Path
 from unittest.mock import MagicMock
 
+import ccxt
 import pytest
-from jsonschema import ValidationError
 
 from freqtrade.commands import Arguments
-from freqtrade.configuration import Configuration, validate_config_consistency
+from freqtrade.configuration import (
+    Configuration,
+    get_informative_candle_type_def,
+    remove_exchange_credentials,
+    sanitize_config,
+    validate_config_consistency,
+)
 from freqtrade.configuration.config_validation import validate_config_schema
-from freqtrade.configuration.deprecated_settings import (check_conflicting_settings,
-                                                         process_deprecated_setting,
-                                                         process_removed_setting,
-                                                         process_temporary_deprecated_settings)
-from freqtrade.configuration.environment_vars import flat_vars_to_nested_dict
-from freqtrade.configuration.load_config import (load_config_file, load_file, load_from_files,
-                                                 log_config_error_range)
+from freqtrade.configuration.deprecated_settings import (
+    check_conflicting_settings,
+    process_deprecated_setting,
+    process_removed_setting,
+    process_temporary_deprecated_settings,
+)
+from freqtrade.configuration.environment_vars import _flat_vars_to_nested_dict
+from freqtrade.configuration.load_config import (
+    load_config_file,
+    load_file,
+    load_from_files,
+    log_config_error_range,
+)
 from freqtrade.constants import DEFAULT_DB_DRYRUN_URL, DEFAULT_DB_PROD_URL, ENV_VAR_PREFIX
-from freqtrade.enums import RunMode
-from freqtrade.exceptions import OperationalException
-from tests.conftest import (CURRENT_TEST_STRATEGY, log_has, log_has_re,
-                            patched_configuration_load_config_file)
+from freqtrade.enums import CandleType, RPCMessageType, RunMode
+from freqtrade.exceptions import ConfigurationError, OperationalException
+from tests.conftest import (
+    CURRENT_TEST_STRATEGY,
+    log_has,
+    log_has_re,
+    patched_configuration_load_config_file,
+)
 
 
 @pytest.fixture(scope="function")
@@ -34,85 +51,86 @@ def all_conf():
 
 def test_load_config_missing_attributes(default_conf) -> None:
     conf = deepcopy(default_conf)
-    conf.pop('exchange')
+    conf.pop("exchange")
 
-    with pytest.raises(ValidationError, match=r".*'exchange' is a required property.*"):
+    with pytest.raises(ConfigurationError, match=r"Missing required setting\(s\): exchange"):
         validate_config_schema(conf)
 
     conf = deepcopy(default_conf)
-    conf.pop('stake_currency')
-    conf['runmode'] = RunMode.DRY_RUN
-    with pytest.raises(ValidationError, match=r".*'stake_currency' is a required property.*"):
+    conf.pop("stake_currency")
+    conf["runmode"] = RunMode.DRY_RUN
+    with pytest.raises(ConfigurationError, match=r"Missing required setting\(s\): stake_currency"):
         validate_config_schema(conf)
 
 
 def test_load_config_incorrect_stake_amount(default_conf) -> None:
-    default_conf['stake_amount'] = 'fake'
+    default_conf["stake_amount"] = "fake"
 
-    with pytest.raises(ValidationError, match=r".*'fake' does not match 'unlimited'.*"):
+    with pytest.raises(ConfigurationError, match=r"stake_amount: .*Input should be 'unlimited'"):
         validate_config_schema(default_conf)
 
 
 def test_load_config_file(default_conf, mocker, caplog) -> None:
-    del default_conf['user_data_dir']
-    default_conf['datadir'] = str(default_conf['datadir'])
-    file_mock = mocker.patch('freqtrade.configuration.load_config.Path.open', mocker.mock_open(
-        read_data=json.dumps(default_conf)
-    ))
+    del default_conf["user_data_dir"]
+    default_conf["datadir"] = str(default_conf["datadir"])
+    file_mock = mocker.patch(
+        "freqtrade.configuration.load_config.Path.open",
+        mocker.mock_open(read_data=json.dumps(default_conf)),
+    )
 
-    validated_conf = load_config_file('somefile')
+    validated_conf = load_config_file("somefile")
     assert file_mock.call_count == 1
     assert validated_conf.items() >= default_conf.items()
 
 
 def test_load_config_file_error(default_conf, mocker, caplog) -> None:
-    del default_conf['user_data_dir']
-    default_conf['datadir'] = str(default_conf['datadir'])
-    filedata = json.dumps(default_conf).replace(
-        '"stake_amount": 0.001,', '"stake_amount": .001,')
-    mocker.patch('freqtrade.configuration.load_config.Path.open',
-                 mocker.mock_open(read_data=filedata))
+    del default_conf["user_data_dir"]
+    default_conf["datadir"] = str(default_conf["datadir"])
+    filedata = json.dumps(default_conf).replace('"stake_amount": 0.001,', '"stake_amount": .001,')
+    mocker.patch(
+        "freqtrade.configuration.load_config.Path.open", mocker.mock_open(read_data=filedata)
+    )
     mocker.patch.object(Path, "read_text", MagicMock(return_value=filedata))
 
     with pytest.raises(OperationalException, match=r".*Please verify the following segment.*"):
-        load_config_file('somefile')
+        load_config_file("somefile")
 
 
 def test_load_config_file_error_range(default_conf, mocker, caplog) -> None:
-    del default_conf['user_data_dir']
-    default_conf['datadir'] = str(default_conf['datadir'])
-    filedata = json.dumps(default_conf).replace(
-        '"stake_amount": 0.001,', '"stake_amount": .001,')
+    del default_conf["user_data_dir"]
+    default_conf["datadir"] = str(default_conf["datadir"])
+    filedata = json.dumps(default_conf).replace('"stake_amount": 0.001,', '"stake_amount": .001,')
     mocker.patch.object(Path, "read_text", MagicMock(return_value=filedata))
 
-    x = log_config_error_range('somefile', 'Parse error at offset 64: Invalid value.')
+    x = log_config_error_range("somefile", "Parse error at offset 64: Invalid value.")
     assert isinstance(x, str)
-    assert (x == '{"max_open_trades": 1, "stake_currency": "BTC", '
-            '"stake_amount": .001, "fiat_display_currency": "USD", '
-            '"timeframe": "5m", "dry_run": true, "cance')
+    assert (
+        x == '{"max_open_trades": 1, "stake_currency": "BTC", '
+        '"stake_amount": .001, "fiat_display_currency": "USD", '
+        '"timeframe": "5m", "dry_run": true, "cance'
+    )
 
     filedata = json.dumps(default_conf, indent=2).replace(
-        '"stake_amount": 0.001,', '"stake_amount": .001,')
+        '"stake_amount": 0.001,', '"stake_amount": .001,'
+    )
     mocker.patch.object(Path, "read_text", MagicMock(return_value=filedata))
 
-    x = log_config_error_range('somefile', 'Parse error at offset 4: Invalid value.')
+    x = log_config_error_range("somefile", "Parse error at offset 4: Invalid value.")
     assert isinstance(x, str)
-    assert (x == '  "max_open_trades": 1,\n  "stake_currency": "BTC",\n'
-            '  "stake_amount": .001,')
+    assert x == '  "max_open_trades": 1,\n  "stake_currency": "BTC",\n  "stake_amount": .001,'
 
-    x = log_config_error_range('-', '')
-    assert x == ''
+    x = log_config_error_range("-", "")
+    assert x == ""
 
 
-def test_load_file_error(tmpdir):
-    testpath = Path(tmpdir) / 'config.json'
+def test_load_file_error(tmp_path):
+    testpath = tmp_path / "config.json"
     with pytest.raises(OperationalException, match=r"File .* not found!"):
         load_file(testpath)
 
 
 def test__args_to_config(caplog):
-
-    arg_list = ['trade', '--strategy-path', 'TestTest']
+    arg_list = ["trade", "--strategy-path", "TestTest"]
     args = Arguments(arg_list).get_parsed_arg()
     configuration = Configuration(args)
     config = {}
@@ -122,90 +140,94 @@ def test__args_to_config(caplog):
         configuration._args_to_config(config, argname="strategy_path", logstring="DeadBeef")
         assert len(w) == 0
         assert log_has("DeadBeef", caplog)
-        assert config['strategy_path'] == "TestTest"
+        assert config["strategy_path"] == "TestTest"
 
     configuration = Configuration(args)
     config = {}
     with warnings.catch_warnings(record=True) as w:
         warnings.simplefilter("always")
         # Deprecation warnings!
-        configuration._args_to_config(config, argname="strategy_path", logstring="DeadBeef",
-                                      deprecated_msg="Going away soon!")
+        configuration._args_to_config(
+            config, argname="strategy_path", logstring="DeadBeef", deprecated_msg="Going away soon!"
+        )
         assert len(w) == 1
         assert issubclass(w[-1].category, DeprecationWarning)
         assert "DEPRECATED: Going away soon!" in str(w[-1].message)
         assert log_has("DeadBeef", caplog)
-        assert config['strategy_path'] == "TestTest"
+        assert config["strategy_path"] == "TestTest"
 
 
 def test_load_config_max_open_trades_zero(default_conf, mocker, caplog) -> None:
-    default_conf['max_open_trades'] = 0
+    default_conf["max_open_trades"] = 0
     patched_configuration_load_config_file(mocker, default_conf)
 
-    args = Arguments(['trade']).get_parsed_arg()
+    args = Arguments(["trade"]).get_parsed_arg()
     configuration = Configuration(args)
     validated_conf = configuration.load_config()
 
-    assert validated_conf['max_open_trades'] == 0
-    assert 'internals' in validated_conf
+    assert validated_conf["max_open_trades"] == 0
+    assert "internals" in validated_conf
 
 
 def test_load_config_combine_dicts(default_conf, mocker, caplog) -> None:
     conf1 = deepcopy(default_conf)
     conf2 = deepcopy(default_conf)
-    del conf1['exchange']['key']
-    del conf1['exchange']['secret']
-    del conf2['exchange']['name']
-    conf2['exchange']['pair_whitelist'] += ['NANO/BTC']
+    del conf1["exchange"]["api_key"]
+    del conf1["exchange"]["secret"]
+    del conf2["exchange"]["name"]
+    conf2["exchange"]["pair_whitelist"] += ["NANO/BTC"]
 
     config_files = [conf1, conf2]
 
     configsmock = MagicMock(side_effect=config_files)
-    mocker.patch(
-        'freqtrade.configuration.load_config.load_config_file',
-        configsmock
-    )
+    mocker.patch("freqtrade.configuration.load_config.load_config_file", configsmock)
 
-    arg_list = ['trade', '-c', 'test_conf.json', '--config', 'test2_conf.json', ]
+    arg_list = [
+        "trade",
+        "-c",
+        "test_conf.json",
+        "--config",
+        "test2_conf.json",
+    ]
     args = Arguments(arg_list).get_parsed_arg()
     configuration = Configuration(args)
     validated_conf = configuration.load_config()
 
-    exchange_conf = default_conf['exchange']
-    assert validated_conf['exchange']['name'] == exchange_conf['name']
-    assert validated_conf['exchange']['key'] == exchange_conf['key']
-    assert validated_conf['exchange']['secret'] == exchange_conf['secret']
-    assert validated_conf['exchange']['pair_whitelist'] != conf1['exchange']['pair_whitelist']
-    assert validated_conf['exchange']['pair_whitelist'] == conf2['exchange']['pair_whitelist']
+    exchange_conf = default_conf["exchange"]
+    assert validated_conf["exchange"]["name"] == exchange_conf["name"]
+    assert validated_conf["exchange"]["api_key"] == exchange_conf["api_key"]
+    assert validated_conf["exchange"]["secret"] == exchange_conf["secret"]
+    assert validated_conf["exchange"]["pair_whitelist"] != conf1["exchange"]["pair_whitelist"]
+    assert validated_conf["exchange"]["pair_whitelist"] == conf2["exchange"]["pair_whitelist"]
 
-    assert 'internals' in validated_conf
+    assert "internals" in validated_conf
 
 
 def test_from_config(default_conf, mocker, caplog) -> None:
     conf1 = deepcopy(default_conf)
     conf2 = deepcopy(default_conf)
-    del conf1['exchange']['key']
-    del conf1['exchange']['secret']
-    del conf2['exchange']['name']
-    conf2['exchange']['pair_whitelist'] += ['NANO/BTC']
-    conf2['fiat_display_currency'] = "EUR"
+    del conf1["exchange"]["api_key"]
+    del conf1["exchange"]["secret"]
+    del conf2["exchange"]["name"]
+    conf2["exchange"]["pair_whitelist"] += ["NANO/BTC"]
+    conf2["fiat_display_currency"] = "EUR"
     config_files = [conf1, conf2]
-    mocker.patch('freqtrade.configuration.configuration.create_datadir', lambda c, x: x)
+    mocker.patch("freqtrade.configuration.configuration.create_datadir", lambda c, x: x)
 
     configsmock = MagicMock(side_effect=config_files)
-    mocker.patch('freqtrade.configuration.load_config.load_config_file', configsmock)
+    mocker.patch("freqtrade.configuration.load_config.load_config_file", configsmock)
 
-    validated_conf = Configuration.from_files(['test_conf.json', 'test2_conf.json'])
+    validated_conf = Configuration.from_files(["test_conf.json", "test2_conf.json"])
 
-    exchange_conf = default_conf['exchange']
-    assert validated_conf['exchange']['name'] == exchange_conf['name']
-    assert validated_conf['exchange']['key'] == exchange_conf['key']
-    assert validated_conf['exchange']['secret'] == exchange_conf['secret']
-    assert validated_conf['exchange']['pair_whitelist'] != conf1['exchange']['pair_whitelist']
-    assert validated_conf['exchange']['pair_whitelist'] == conf2['exchange']['pair_whitelist']
-    assert validated_conf['fiat_display_currency'] == "EUR"
-    assert 'internals' in validated_conf
-    assert isinstance(validated_conf['user_data_dir'], Path)
+    exchange_conf = default_conf["exchange"]
+    assert validated_conf["exchange"]["name"] == exchange_conf["name"]
+    assert validated_conf["exchange"]["api_key"] == exchange_conf["api_key"]
+    assert validated_conf["exchange"]["secret"] == exchange_conf["secret"]
+    assert validated_conf["exchange"]["pair_whitelist"] != conf1["exchange"]["pair_whitelist"]
+    assert validated_conf["exchange"]["pair_whitelist"] == conf2["exchange"]["pair_whitelist"]
+    assert validated_conf["fiat_display_currency"] == "EUR"
+    assert "internals" in validated_conf
+    assert isinstance(validated_conf["user_data_dir"], Path)
 
 
 def test_from_recursive_files(testdatadir) -> None:
@@ -215,97 +237,100 @@ def test_from_recursive_files(testdatadir) -> None:
 
     assert conf
     # Exchange comes from "the first config"
-    assert conf['exchange']
+    assert conf["exchange"]
     # Pricing comes from the 2nd config
-    assert conf['entry_pricing']
-    assert conf['entry_pricing']['price_side'] == "same"
-    assert conf['exit_pricing']
+    assert conf["entry_pricing"]
+    assert conf["entry_pricing"]["price_side"] == "same"
+    assert conf["exit_pricing"]
     # The other key comes from pricing2, which is imported by pricing.json.
     # pricing.json is a level higher, therefore wins.
-    assert conf['exit_pricing']['price_side'] == "same"
+    assert conf["exit_pricing"]["price_side"] == "same"
 
-    assert len(conf['config_files']) == 4
-    assert 'testconfig.json' in conf['config_files'][0]
-    assert 'test_pricing_conf.json' in conf['config_files'][1]
-    assert 'test_base_config.json' in conf['config_files'][2]
-    assert 'test_pricing2_conf.json' in conf['config_files'][3]
+    assert len(conf["config_files"]) == 4
+    assert "testconfig.json" in conf["config_files"][0]
+    assert "test_pricing_conf.json" in conf["config_files"][1]
+    assert "test_base_config.json" in conf["config_files"][2]
+    assert "test_pricing2_conf.json" in conf["config_files"][3]
 
     files = testdatadir / "testconfigs/recursive.json"
-    with pytest.raises(OperationalException, match="Config loop detected."):
+    with pytest.raises(OperationalException, match=r"Config loop detected\."):
         load_from_files([files])
 
 
 def test_print_config(default_conf, mocker, caplog) -> None:
     conf1 = deepcopy(default_conf)
     # Delete non-json elements from default_conf
-    del conf1['user_data_dir']
-    conf1['datadir'] = str(conf1['datadir'])
+    del conf1["user_data_dir"]
+    conf1["datadir"] = str(conf1["datadir"])
     config_files = [conf1]
 
     configsmock = MagicMock(side_effect=config_files)
-    mocker.patch('freqtrade.configuration.configuration.create_datadir', lambda c, x: x)
-    mocker.patch('freqtrade.configuration.configuration.load_from_files', configsmock)
+    mocker.patch("freqtrade.configuration.configuration.create_datadir", lambda c, x: x)
+    mocker.patch("freqtrade.configuration.configuration.load_from_files", configsmock)
 
-    validated_conf = Configuration.from_files(['test_conf.json'])
+    validated_conf = Configuration.from_files(["test_conf.json"])
 
-    assert isinstance(validated_conf['user_data_dir'], Path)
+    assert isinstance(validated_conf["user_data_dir"], Path)
     assert "user_data_dir" in validated_conf
     assert "original_config" in validated_conf
-    assert isinstance(json.dumps(validated_conf['original_config']), str)
+    assert isinstance(json.dumps(validated_conf["original_config"]), str)
 
 
 def test_load_config_max_open_trades_minus_one(default_conf, mocker, caplog) -> None:
-    default_conf['max_open_trades'] = -1
+    default_conf["max_open_trades"] = -1
     patched_configuration_load_config_file(mocker, default_conf)
 
-    args = Arguments(['trade']).get_parsed_arg()
+    args = Arguments(["trade"]).get_parsed_arg()
     configuration = Configuration(args)
     validated_conf = configuration.load_config()
 
-    assert validated_conf['max_open_trades'] > 999999999
-    assert validated_conf['max_open_trades'] == float('inf')
+    assert validated_conf["max_open_trades"] > 999999999
+    assert validated_conf["max_open_trades"] == float("inf")
     assert "runmode" in validated_conf
-    assert validated_conf['runmode'] == RunMode.DRY_RUN
+    assert validated_conf["runmode"] == RunMode.DRY_RUN
 
 
 def test_load_config_file_exception(mocker) -> None:
     mocker.patch(
-        'freqtrade.configuration.configuration.Path.open',
-        MagicMock(side_effect=FileNotFoundError('File not found'))
+        "freqtrade.configuration.configuration.Path.open",
+        MagicMock(side_effect=FileNotFoundError("File not found")),
     )
 
     with pytest.raises(OperationalException, match=r'.*Config file "somefile" not found!*'):
-        load_config_file('somefile')
+        load_config_file("somefile")
 
 
 def test_load_config(default_conf, mocker) -> None:
-    del default_conf['strategy_path']
+    del default_conf["strategy_path"]
     patched_configuration_load_config_file(mocker, default_conf)
 
-    args = Arguments(['trade']).get_parsed_arg()
+    args = Arguments(["trade"]).get_parsed_arg()
     configuration = Configuration(args)
     validated_conf = configuration.load_config()
 
-    assert validated_conf.get('strategy_path') is None
-    assert 'edge' not in validated_conf
+    assert validated_conf.get("strategy_path") is None
+    assert "edge" not in validated_conf
 
 
 def test_load_config_with_params(default_conf, mocker) -> None:
     patched_configuration_load_config_file(mocker, default_conf)
 
     arglist = [
-        'trade',
-        '--strategy', 'TestStrategy',
-        '--strategy-path', '/some/path',
-        '--db-url', 'sqlite:///someurl',
+        "trade",
+        "--strategy",
+        "TestStrategy",
+        "--strategy-path",
+        "/some/path",
+        "--db-url",
+        "sqlite:///someurl",
     ]
     args = Arguments(arglist).get_parsed_arg()
     configuration = Configuration(args)
     validated_conf = configuration.load_config()
 
-    assert validated_conf.get('strategy') == 'TestStrategy'
-    assert validated_conf.get('strategy_path') == '/some/path'
-    assert validated_conf.get('db_url') == 'sqlite:///someurl'
+    assert validated_conf.get("strategy") == "TestStrategy"
+    assert validated_conf.get("strategy_path") == "/some/path"
+    assert validated_conf.get("db_url") == "sqlite:///someurl"
 
     # Test conf provided db_url prod
     conf = default_conf.copy()
@@ -313,16 +338,12 @@ def test_load_config_with_params(default_conf, mocker) -> None:
     conf["db_url"] = "sqlite:///path/to/db.sqlite"
     patched_configuration_load_config_file(mocker, conf)
 
-    arglist = [
-        'trade',
-        '--strategy', 'TestStrategy',
-        '--strategy-path', '/some/path'
-    ]
+    arglist = ["trade", "--strategy", "TestStrategy", "--strategy-path", "/some/path"]
     args = Arguments(arglist).get_parsed_arg()
 
     configuration = Configuration(args)
     validated_conf = configuration.load_config()
-    assert validated_conf.get('db_url') == "sqlite:///path/to/db.sqlite"
+    assert validated_conf.get("db_url") == "sqlite:///path/to/db.sqlite"
 
     # Test conf provided db_url dry_run
     conf = default_conf.copy()
@@ -330,16 +351,12 @@ def test_load_config_with_params(default_conf, mocker) -> None:
     conf["db_url"] = "sqlite:///path/to/db.sqlite"
     patched_configuration_load_config_file(mocker, conf)
 
-    arglist = [
-        'trade',
-        '--strategy', 'TestStrategy',
-        '--strategy-path', '/some/path'
-    ]
+    arglist = ["trade", "--strategy", "TestStrategy", "--strategy-path", "/some/path"]
     args = Arguments(arglist).get_parsed_arg()
 
     configuration = Configuration(args)
     validated_conf = configuration.load_config()
-    assert validated_conf.get('db_url') == "sqlite:///path/to/db.sqlite"
+    assert validated_conf.get("db_url") == "sqlite:///path/to/db.sqlite"
 
     # Test args provided db_url prod
     conf = default_conf.copy()
@@ -347,18 +364,14 @@ def test_load_config_with_params(default_conf, mocker) -> None:
     del conf["db_url"]
     patched_configuration_load_config_file(mocker, conf)
 
-    arglist = [
-        'trade',
-        '--strategy', 'TestStrategy',
-        '--strategy-path', '/some/path'
-    ]
+    arglist = ["trade", "--strategy", "TestStrategy", "--strategy-path", "/some/path"]
     args = Arguments(arglist).get_parsed_arg()
 
     configuration = Configuration(args)
     validated_conf = configuration.load_config()
-    assert validated_conf.get('db_url') == DEFAULT_DB_PROD_URL
+    assert validated_conf.get("db_url") == DEFAULT_DB_PROD_URL
     assert "runmode" in validated_conf
-    assert validated_conf['runmode'] == RunMode.LIVE
+    assert validated_conf["runmode"] == RunMode.LIVE
 
     # Test args provided db_url dry_run
     conf = default_conf.copy()
@@ -366,58 +379,60 @@ def test_load_config_with_params(default_conf, mocker) -> None:
     conf["db_url"] = DEFAULT_DB_PROD_URL
     patched_configuration_load_config_file(mocker, conf)
 
-    arglist = [
-        'trade',
-        '--strategy', 'TestStrategy',
-        '--strategy-path', '/some/path'
-    ]
+    arglist = ["trade", "--strategy", "TestStrategy", "--strategy-path", "/some/path"]
     args = Arguments(arglist).get_parsed_arg()
 
     configuration = Configuration(args)
     validated_conf = configuration.load_config()
-    assert validated_conf.get('db_url') == DEFAULT_DB_DRYRUN_URL
+    assert validated_conf.get("db_url") == DEFAULT_DB_DRYRUN_URL
 
 
-@pytest.mark.parametrize("config_value,expected,arglist", [
-    (True, True, ['trade', '--dry-run']),  # Leave config untouched
-    (False, True, ['trade', '--dry-run']),  # Override config untouched
-    (False, False, ['trade']),  # Leave config untouched
-    (True, True, ['trade']),  # Leave config untouched
-])
+@pytest.mark.parametrize(
+    "config_value,expected,arglist",
+    [
+        (True, True, ["trade", "--dry-run"]),  # Leave config untouched
+        (False, True, ["trade", "--dry-run"]),  # Override config untouched
+        (False, False, ["trade"]),  # Leave config untouched
+        (True, True, ["trade"]),  # Leave config untouched
+    ],
+)
 def test_load_dry_run(default_conf, mocker, config_value, expected, arglist) -> None:
-
-    default_conf['dry_run'] = config_value
+    default_conf["dry_run"] = config_value
     patched_configuration_load_config_file(mocker, default_conf)
 
     configuration = Configuration(Arguments(arglist).get_parsed_arg())
     validated_conf = configuration.load_config()
 
-    assert validated_conf['dry_run'] is expected
-    assert validated_conf['runmode'] == (RunMode.DRY_RUN if expected else RunMode.LIVE)
+    assert validated_conf["dry_run"] is expected
+    assert validated_conf["runmode"] == (RunMode.DRY_RUN if expected else RunMode.LIVE)
 
 
-def test_load_custom_strategy(default_conf, mocker) -> None:
-    default_conf.update({
-        'strategy': 'CustomStrategy',
-        'strategy_path': '/tmp/strategies',
-    })
+def test_load_custom_strategy(default_conf, mocker, tmp_path) -> None:
+    default_conf.update(
+        {
+            "strategy": "CustomStrategy",
+            "strategy_path": f"{tmp_path}/strategies",
+        }
+    )
     patched_configuration_load_config_file(mocker, default_conf)
 
-    args = Arguments(['trade']).get_parsed_arg()
+    args = Arguments(["trade"]).get_parsed_arg()
     configuration = Configuration(args)
     validated_conf = configuration.load_config()
 
-    assert validated_conf.get('strategy') == 'CustomStrategy'
-    assert validated_conf.get('strategy_path') == '/tmp/strategies'
+    assert validated_conf.get("strategy") == "CustomStrategy"
+    assert validated_conf.get("strategy_path") == f"{tmp_path}/strategies"
 
 
 def test_show_info(default_conf, mocker, caplog) -> None:
     patched_configuration_load_config_file(mocker, default_conf)
 
     arglist = [
-        'trade',
-        '--strategy', 'TestStrategy',
-        '--db-url', 'sqlite:///tmp/testdb',
+        "trade",
+        "--strategy",
+        "TestStrategy",
+        "--db-url",
+        "sqlite:///tmp/testdb",
     ]
     args = Arguments(arglist).get_parsed_arg()
 
@@ -425,194 +440,200 @@ def test_show_info(default_conf, mocker, caplog) -> None:
     configuration.get_config()
 
     assert log_has('Using DB: "sqlite:///tmp/testdb"', caplog)
-    assert log_has('Dry run is enabled', caplog)
+    assert log_has("Dry run is enabled", caplog)
 
 
 def test_setup_configuration_without_arguments(mocker, default_conf, caplog) -> None:
     patched_configuration_load_config_file(mocker, default_conf)
 
     arglist = [
-        'backtesting',
-        '--config', 'config.json',
-        '--strategy', CURRENT_TEST_STRATEGY,
+        "backtesting",
+        "--config",
+        "config.json",
+        "--strategy",
+        CURRENT_TEST_STRATEGY,
     ]
 
     args = Arguments(arglist).get_parsed_arg()
 
     configuration = Configuration(args)
     config = configuration.get_config()
-    assert 'max_open_trades' in config
-    assert 'stake_currency' in config
-    assert 'stake_amount' in config
-    assert 'exchange' in config
-    assert 'pair_whitelist' in config['exchange']
-    assert 'datadir' in config
-    assert 'user_data_dir' in config
-    assert log_has('Using data directory: {} ...'.format(config['datadir']), caplog)
-    assert 'timeframe' in config
-    assert not log_has('Parameter -i/--timeframe detected ...', caplog)
+    assert "max_open_trades" in config
+    assert "stake_currency" in config
+    assert "stake_amount" in config
+    assert "exchange" in config
+    assert "pair_whitelist" in config["exchange"]
+    assert "datadir" in config
+    assert "user_data_dir" in config
+    assert log_has("Using data directory: {} ...".format(config["datadir"]), caplog)
+    assert "timeframe" in config
+    assert not log_has("Parameter -i/--timeframe detected ...", caplog)
 
-    assert 'position_stacking' not in config
-    assert not log_has('Parameter --enable-position-stacking detected ...', caplog)
+    assert "position_stacking" not in config
+    assert not log_has("Parameter --enable-position-stacking detected ...", caplog)
 
-    assert 'timerange' not in config
+    assert "timerange" not in config
 
 
-def test_setup_configuration_with_arguments(mocker, default_conf, caplog) -> None:
+def test_setup_configuration_with_arguments(mocker, default_conf, caplog, tmp_path) -> None:
     patched_configuration_load_config_file(mocker, default_conf)
+    mocker.patch("freqtrade.configuration.configuration.create_datadir", lambda c, x: x)
     mocker.patch(
-        'freqtrade.configuration.configuration.create_datadir',
-        lambda c, x: x
-    )
-    mocker.patch(
-        'freqtrade.configuration.configuration.create_userdata_dir',
-        lambda x, *args, **kwargs: Path(x)
+        "freqtrade.configuration.configuration.create_userdata_dir",
+        lambda x, *args, **kwargs: Path(x),
     )
     arglist = [
-        'backtesting',
-        '--config', 'config.json',
-        '--strategy', CURRENT_TEST_STRATEGY,
-        '--datadir', '/foo/bar',
-        '--userdir', "/tmp/freqtrade",
-        '--timeframe', '1m',
-        '--enable-position-stacking',
-        '--disable-max-market-positions',
-        '--timerange', ':100',
-        '--export', 'trades',
-        '--stake-amount', 'unlimited'
+        "backtesting",
+        "--config",
+        "config.json",
+        "--strategy",
+        CURRENT_TEST_STRATEGY,
+        "--datadir",
+        "/foo/bar",
+        "--userdir",
+        f"{tmp_path}/freqtrade",
+        "--timeframe",
+        "1m",
+        "--enable-position-stacking",
+        "--timerange",
+        ":100",
+        "--export",
+        "trades",
+        "--stake-amount",
+        "unlimited",
     ]
 
     args = Arguments(arglist).get_parsed_arg()
 
     configuration = Configuration(args)
     config = configuration.get_config()
-    assert 'max_open_trades' in config
-    assert 'stake_currency' in config
-    assert 'stake_amount' in config
-    assert 'exchange' in config
-    assert 'pair_whitelist' in config['exchange']
-    assert 'datadir' in config
-    assert log_has('Using data directory: {} ...'.format("/foo/bar"), caplog)
-    assert log_has('Using user-data directory: {} ...'.format(Path("/tmp/freqtrade")), caplog)
-    assert 'user_data_dir' in config
+    assert "max_open_trades" in config
+    assert "stake_currency" in config
+    assert "stake_amount" in config
+    assert "exchange" in config
+    assert "pair_whitelist" in config["exchange"]
+    assert "datadir" in config
+    assert log_has("Using data directory: {} ...".format("/foo/bar"), caplog)
+    assert log_has(f"Using user-data directory: {tmp_path / 'freqtrade'} ...", caplog)
+    assert "user_data_dir" in config
 
-    assert 'timeframe' in config
-    assert log_has('Parameter -i/--timeframe detected ... Using timeframe: 1m ...',
-                   caplog)
+    assert "timeframe" in config
+    assert log_has("Parameter -i/--timeframe detected ... Using timeframe: 1m ...", caplog)
 
-    assert 'position_stacking' in config
-    assert log_has('Parameter --enable-position-stacking detected ...', caplog)
+    assert "position_stacking" in config
+    assert log_has("Parameter --enable-position-stacking detected ...", caplog)
 
-    assert 'use_max_market_positions' in config
-    assert log_has('Parameter --disable-max-market-positions detected ...', caplog)
-    assert log_has('max_open_trades set to unlimited ...', caplog)
+    assert "timerange" in config
+    assert log_has("Parameter --timerange detected: {} ...".format(config["timerange"]), caplog)
 
-    assert 'timerange' in config
-    assert log_has('Parameter --timerange detected: {} ...'.format(config['timerange']), caplog)
-
-    assert 'export' in config
-    assert log_has('Parameter --export detected: {} ...'.format(config['export']), caplog)
-    assert 'stake_amount' in config
-    assert config['stake_amount'] == 'unlimited'
+    assert "export" in config
+    assert log_has("Parameter --export detected: {} ...".format(config["export"]), caplog)
+    assert "stake_amount" in config
+    assert config["stake_amount"] == "unlimited"
 
 
 def test_setup_configuration_with_stratlist(mocker, default_conf, caplog) -> None:
-    """
-    Test setup_configuration() function
-    """
+    """Test setup_configuration() function"""
     patched_configuration_load_config_file(mocker, default_conf)
 
     arglist = [
-        'backtesting',
-        '--config', 'config.json',
-        '--timeframe', '1m',
-        '--export', 'trades',
-        '--strategy-list',
+        "backtesting",
+        "--config",
+        "config.json",
+        "--timeframe",
+        "1m",
+        "--export",
+        "trades",
+        "--strategy-list",
         CURRENT_TEST_STRATEGY,
-        'TestStrategy'
+        "TestStrategy",
     ]
 
     args = Arguments(arglist).get_parsed_arg()
 
     configuration = Configuration(args, RunMode.BACKTEST)
     config = configuration.get_config()
-    assert config['runmode'] == RunMode.BACKTEST
-    assert 'max_open_trades' in config
-    assert 'stake_currency' in config
-    assert 'stake_amount' in config
-    assert 'exchange' in config
-    assert 'pair_whitelist' in config['exchange']
-    assert 'datadir' in config
-    assert log_has('Using data directory: {} ...'.format(config['datadir']), caplog)
-    assert 'timeframe' in config
-    assert log_has('Parameter -i/--timeframe detected ... Using timeframe: 1m ...',
-                   caplog)
+    assert config["runmode"] == RunMode.BACKTEST
+    assert "max_open_trades" in config
+    assert "stake_currency" in config
+    assert "stake_amount" in config
+    assert "exchange" in config
+    assert "pair_whitelist" in config["exchange"]
+    assert "datadir" in config
+    assert log_has("Using data directory: {} ...".format(config["datadir"]), caplog)
+    assert "timeframe" in config
+    assert log_has("Parameter -i/--timeframe detected ... Using timeframe: 1m ...", caplog)
 
-    assert 'strategy_list' in config
-    assert log_has('Using strategy list of 2 strategies', caplog)
+    assert "strategy_list" in config
+    assert log_has("Using strategy list of 2 strategies", caplog)
 
-    assert 'position_stacking' not in config
+    assert "position_stacking" not in config
 
-    assert 'use_max_market_positions' not in config
+    assert "timerange" not in config
 
-    assert 'timerange' not in config
-
-    assert 'export' in config
-    assert log_has('Parameter --export detected: {} ...'.format(config['export']), caplog)
+    assert "export" in config
+    assert log_has("Parameter --export detected: {} ...".format(config["export"]), caplog)
 
 
 def test_hyperopt_with_arguments(mocker, default_conf, caplog) -> None:
     patched_configuration_load_config_file(mocker, default_conf)
 
     arglist = [
-        'hyperopt',
-        '--epochs', '10',
-        '--spaces', 'all',
+        "hyperopt",
+        "--epochs",
+        "10",
+        "--spaces",
+        "all",
     ]
     args = Arguments(arglist).get_parsed_arg()
 
     configuration = Configuration(args, RunMode.HYPEROPT)
     config = configuration.get_config()
 
-    assert 'epochs' in config
-    assert int(config['epochs']) == 10
-    assert log_has('Parameter --epochs detected ... Will run Hyperopt with for 10 epochs ...',
-                   caplog)
+    assert "epochs" in config
+    assert int(config["epochs"]) == 10
+    assert log_has(
+        "Parameter --epochs detected ... Will run Hyperopt with for 10 epochs ...", caplog
+    )
 
-    assert 'spaces' in config
-    assert config['spaces'] == ['all']
+    assert "spaces" in config
+    assert config["spaces"] == ["all"]
     assert log_has("Parameter -s/--spaces detected: ['all']", caplog)
     assert "runmode" in config
-    assert config['runmode'] == RunMode.HYPEROPT
+    assert config["runmode"] == RunMode.HYPEROPT
 
 
 def test_cli_verbose_with_params(default_conf, mocker, caplog) -> None:
     patched_configuration_load_config_file(mocker, default_conf)
 
     # Prevent setting loggers
-    mocker.patch('freqtrade.loggers.set_loggers', MagicMock)
-    arglist = ['trade', '-vvv']
+    mocker.patch("freqtrade.loggers.logging.config.dictConfig", MagicMock)
+    arglist = ["trade", "-vvv"]
     args = Arguments(arglist).get_parsed_arg()
 
     configuration = Configuration(args)
     validated_conf = configuration.load_config()
 
-    assert validated_conf.get('verbosity') == 3
-    assert log_has('Verbosity set to 3', caplog)
+    assert validated_conf.get("verbosity") == 3
+    assert log_has("Verbosity set to 3", caplog)
 
 
-def test_set_logfile(default_conf, mocker, tmpdir):
+@pytest.mark.usefixtures("keep_log_config_loggers")
+def test_set_logfile(default_conf, mocker, tmp_path):
+    default_conf["ft_tests_force_logging"] = True
     patched_configuration_load_config_file(mocker, default_conf)
-    f = Path(tmpdir / "test_file.log")
+    f = tmp_path / "test_file.log"
     assert not f.is_file()
     arglist = [
-        'trade', '--logfile', str(f),
+        "trade",
+        "--logfile",
+        str(f),
     ]
     args = Arguments(arglist).get_parsed_arg()
     configuration = Configuration(args)
     validated_conf = configuration.load_config()
 
-    assert validated_conf['logfile'] == str(f)
+    assert validated_conf["logfile"] == str(f)
     assert f.is_file()
     try:
         f.unlink()
@@ -621,15 +642,15 @@ def test_set_logfile(default_conf, mocker, tmpdir):
 
 
 def test_load_config_warn_forcebuy(default_conf, mocker, caplog) -> None:
-    default_conf['force_entry_enable'] = True
+    default_conf["force_entry_enable"] = True
     patched_configuration_load_config_file(mocker, default_conf)
 
-    args = Arguments(['trade']).get_parsed_arg()
+    args = Arguments(["trade"]).get_parsed_arg()
     configuration = Configuration(args)
     validated_conf = configuration.load_config()
 
-    assert validated_conf.get('force_entry_enable')
-    assert log_has('`force_entry_enable` RPC message enabled.', caplog)
+    assert validated_conf.get("force_entry_enable")
+    assert log_has("`force_entry_enable` RPC message enabled.", caplog)
 
 
 def test_validate_default_conf(default_conf) -> None:
@@ -637,16 +658,111 @@ def test_validate_default_conf(default_conf) -> None:
     validate_config_schema(default_conf)
 
 
+def test_validate_informative_exchanges(default_conf) -> None:
+    default_conf["informative_exchanges"] = {
+        "kraken": {"trading_mode": "spot", "ccxt_config": {"timeout": 1000}},
+        "coinbase": {},
+    }
+    validate_config_schema(default_conf)
+
+    # Informative exchanges are read-only - credentials are not allowed.
+    default_conf["informative_exchanges"]["kraken"]["secret"] = "secret"
+    with pytest.raises(
+        ConfigurationError,
+        match=r"informative_exchanges.kraken.secret: Extra inputs are not permitted",
+    ):
+        validate_config_schema(default_conf)
+
+
+def test_validate_config_schema_defaults_and_unknown_keys(default_conf) -> None:
+    default_conf["telegram"] = {"enabled": False, "token": "", "chat_id": ""}
+    default_conf["my_strategy_setting"] = {"value": 5}
+    del default_conf["internals"]
+
+    assert validate_config_schema(default_conf) is default_conf
+    # Unknown keys are kept as they are
+    assert default_conf["my_strategy_setting"] == {"value": 5}
+    # Defaults are added - including nested ones of the added default.
+    assert default_conf["internals"] == {}
+    assert default_conf["spaces"] == ["default"]
+    assert default_conf["telegram"]["notification_settings"]["entry_fill"] == "off"
+    assert default_conf["exchange"]["markets_refresh_interval"] == 60
+    # Settings without default are not added.
+    assert "webhook" not in default_conf
+    assert "uid" not in default_conf["exchange"]
+
+    # Mutable defaults are not shared between configurations.
+    default_conf["spaces"].append("buy")
+    conf2 = {"exchange": {"name": "binance"}, "dry_run": True}
+    validate_config_schema(conf2)
+    assert conf2["spaces"] == ["default"]
+
+
+@pytest.mark.parametrize(
+    "key,value,match",
+    [
+        ("max_open_trades", "5", r"max_open_trades: Input should be a valid number"),
+        ("dry_run", "true", r"dry_run: Input should be a valid boolean"),
+        ("stake_amount", 0, r"stake_amount: Input should be greater than or equal to 0.0001"),
+        ("pairlists", [{"method": "Foo"}], r"pairlists\[0\].method: Input should be"),
+        ("dry_run_wallet", {"USDT/BTC": 5}, r"dry_run_wallet.USDT/BTC: String should match"),
+    ],
+)
+def test_validate_config_schema_errors(default_conf, key, value, match) -> None:
+    # Values are validated strictly - without type coercion.
+    default_conf[key] = value
+    with pytest.raises(ConfigurationError, match=match):
+        validate_config_schema(default_conf)
+
+
+def test_config_schema_webhook_message_types() -> None:
+    from freqtrade.config_schema.config_schema import WebhookConfig
+
+    assert {m.value for m in RPCMessageType} <= set(WebhookConfig.model_fields)
+
+
+def test_load_config_informative_exchanges_lowercase(default_conf, mocker) -> None:
+    default_conf["informative_exchanges"] = {
+        "Kraken": {"trading_mode": "spot"},
+        "coinbase": {},
+    }
+    patched_configuration_load_config_file(mocker, default_conf)
+    args = Arguments(["trade"]).get_parsed_arg()
+
+    validated_conf = Configuration(args).load_config()
+    assert validated_conf["informative_exchanges"] == {
+        "kraken": {"trading_mode": "spot"},
+        "coinbase": {},
+    }
+
+    default_conf["informative_exchanges"]["kraken"] = {}
+    patched_configuration_load_config_file(mocker, default_conf)
+    with pytest.raises(ConfigurationError, match=r"contains kraken more than once"):
+        Configuration(args).load_config()
+
+
+@pytest.mark.parametrize("fiat", ["EUR", "USD", "", None])
+def test_validate_fiat_currency_options(default_conf, fiat) -> None:
+    # Validate via our validator - we allow setting defaults!
+    if fiat is not None:
+        default_conf["fiat_display_currency"] = fiat
+    else:
+        del default_conf["fiat_display_currency"]
+    validate_config_schema(default_conf)
+
+
 def test_validate_max_open_trades(default_conf):
-    default_conf['max_open_trades'] = float('inf')
-    default_conf['stake_amount'] = 'unlimited'
-    with pytest.raises(OperationalException, match='`max_open_trades` and `stake_amount` '
-                                                   'cannot both be unlimited.'):
+    default_conf["max_open_trades"] = float("inf")
+    default_conf["stake_amount"] = "unlimited"
+    with pytest.raises(
+        OperationalException,
+        match=r"`max_open_trades` and `stake_amount` cannot both be unlimited\.",
+    ):
         validate_config_consistency(default_conf)
 
 
 def test_validate_price_side(default_conf):
-    default_conf['order_types'] = {
+    default_conf["order_types"] = {
         "entry": "limit",
         "exit": "limit",
         "stoploss": "limit",
@@ -656,346 +772,393 @@ def test_validate_price_side(default_conf):
     validate_config_consistency(default_conf)
 
     conf = deepcopy(default_conf)
-    conf['order_types']['entry'] = 'market'
-    with pytest.raises(OperationalException,
-                       match='Market entry orders require entry_pricing.price_side = "other".'):
+    conf["order_types"]["entry"] = "market"
+    with pytest.raises(
+        OperationalException,
+        match=r'Market entry orders require entry_pricing.price_side = "other"\.',
+    ):
         validate_config_consistency(conf)
 
     conf = deepcopy(default_conf)
-    conf['order_types']['exit'] = 'market'
-    with pytest.raises(OperationalException,
-                       match='Market exit orders require exit_pricing.price_side = "other".'):
+    conf["order_types"]["exit"] = "market"
+    with pytest.raises(
+        OperationalException,
+        match=r'Market exit orders require exit_pricing.price_side = "other"\.',
+    ):
         validate_config_consistency(conf)
 
     # Validate inversed case
     conf = deepcopy(default_conf)
-    conf['order_types']['exit'] = 'market'
-    conf['order_types']['entry'] = 'market'
-    conf['exit_pricing']['price_side'] = 'bid'
-    conf['entry_pricing']['price_side'] = 'ask'
+    conf["order_types"]["exit"] = "market"
+    conf["order_types"]["entry"] = "market"
+    conf["exit_pricing"]["price_side"] = "bid"
+    conf["entry_pricing"]["price_side"] = "ask"
 
     validate_config_consistency(conf)
 
 
 def test_validate_tsl(default_conf):
-    default_conf['stoploss'] = 0.0
-    with pytest.raises(OperationalException, match='The config stoploss needs to be different '
-                                                   'from 0 to avoid problems with sell orders.'):
+    default_conf["stoploss"] = 0.0
+    with pytest.raises(
+        OperationalException,
+        match=r"The config stoploss needs to be different "
+        r"from 0 to avoid problems with sell orders\.",
+    ):
         validate_config_consistency(default_conf)
-    default_conf['stoploss'] = -0.10
+    default_conf["stoploss"] = -0.10
 
-    default_conf['trailing_stop'] = True
-    default_conf['trailing_stop_positive'] = 0
-    default_conf['trailing_stop_positive_offset'] = 0
+    default_conf["trailing_stop"] = True
+    default_conf["trailing_stop_positive"] = 0
+    default_conf["trailing_stop_positive_offset"] = 0
 
-    default_conf['trailing_only_offset_is_reached'] = True
-    with pytest.raises(OperationalException,
-                       match=r'The config trailing_only_offset_is_reached needs '
-                       'trailing_stop_positive_offset to be more than 0 in your config.'):
-        validate_config_consistency(default_conf)
-
-    default_conf['trailing_stop_positive_offset'] = 0.01
-    default_conf['trailing_stop_positive'] = 0.015
-    with pytest.raises(OperationalException,
-                       match=r'The config trailing_stop_positive_offset needs '
-                       'to be greater than trailing_stop_positive in your config.'):
+    default_conf["trailing_only_offset_is_reached"] = True
+    with pytest.raises(
+        OperationalException,
+        match=r"The config trailing_only_offset_is_reached needs "
+        "trailing_stop_positive_offset to be more than 0 in your config.",
+    ):
         validate_config_consistency(default_conf)
 
-    default_conf['trailing_stop_positive'] = 0.01
-    default_conf['trailing_stop_positive_offset'] = 0.015
+    default_conf["trailing_stop_positive_offset"] = 0.01
+    default_conf["trailing_stop_positive"] = 0.015
+    with pytest.raises(
+        OperationalException,
+        match=r"The config trailing_stop_positive_offset needs "
+        "to be greater than trailing_stop_positive in your config.",
+    ):
+        validate_config_consistency(default_conf)
+
+    default_conf["trailing_stop_positive"] = 0.01
+    default_conf["trailing_stop_positive_offset"] = 0.015
     validate_config_consistency(default_conf)
 
     # 0 trailing stop positive - results in "Order would trigger immediately"
-    default_conf['trailing_stop_positive'] = 0
-    default_conf['trailing_stop_positive_offset'] = 0.02
-    default_conf['trailing_only_offset_is_reached'] = False
-    with pytest.raises(OperationalException,
-                       match='The config trailing_stop_positive needs to be different from 0 '
-                       'to avoid problems with sell orders'):
+    default_conf["trailing_stop_positive"] = 0
+    default_conf["trailing_stop_positive_offset"] = 0.02
+    default_conf["trailing_only_offset_is_reached"] = False
+    with pytest.raises(
+        OperationalException,
+        match="The config trailing_stop_positive needs to be different from 0 "
+        "to avoid problems with sell orders",
+    ):
         validate_config_consistency(default_conf)
 
 
-def test_validate_edge2(edge_conf):
-    edge_conf.update({
-        "use_exit_signal": True,
-    })
-    # Passes test
-    validate_config_consistency(edge_conf)
-
-    edge_conf.update({
-        "use_exit_signal": False,
-    })
-    with pytest.raises(OperationalException, match="Edge requires `use_exit_signal` to be True, "
-                       "otherwise no sells will happen."):
-        validate_config_consistency(edge_conf)
-
-
 def test_validate_whitelist(default_conf):
-    default_conf['runmode'] = RunMode.DRY_RUN
+    default_conf["runmode"] = RunMode.DRY_RUN
     # Test regular case - has whitelist and uses StaticPairlist
     validate_config_consistency(default_conf)
     conf = deepcopy(default_conf)
-    del conf['exchange']['pair_whitelist']
+    del conf["exchange"]["pair_whitelist"]
     # Test error case
-    with pytest.raises(OperationalException,
-                       match="StaticPairList requires pair_whitelist to be set."):
-
+    with pytest.raises(
+        OperationalException, match=r"StaticPairList requires pair_whitelist to be set\."
+    ):
         validate_config_consistency(conf)
 
     conf = deepcopy(default_conf)
 
-    conf.update({"pairlists": [{
-        "method": "VolumePairList",
-    }]})
+    conf.update(
+        {
+            "pairlists": [
+                {
+                    "method": "VolumePairList",
+                }
+            ]
+        }
+    )
     # Dynamic whitelist should not care about pair_whitelist
     validate_config_consistency(conf)
-    del conf['exchange']['pair_whitelist']
+    del conf["exchange"]["pair_whitelist"]
 
     validate_config_consistency(conf)
-
-
-@pytest.mark.parametrize('protconf,expected', [
-    ([], None),
-    ([{"method": "StoplossGuard", "lookback_period": 2000, "stop_duration_candles": 10}], None),
-    ([{"method": "StoplossGuard", "lookback_period_candles": 20, "stop_duration": 10}], None),
-    ([{"method": "StoplossGuard", "lookback_period_candles": 20, "lookback_period": 2000,
-       "stop_duration": 10}], r'Protections must specify either `lookback_period`.*'),
-    ([{"method": "StoplossGuard", "lookback_period": 20, "stop_duration": 10,
-       "stop_duration_candles": 10}], r'Protections must specify either `stop_duration`.*'),
-])
-def test_validate_protections(default_conf, protconf, expected):
-    conf = deepcopy(default_conf)
-    conf['protections'] = protconf
-    if expected:
-        with pytest.raises(OperationalException, match=expected):
-            validate_config_consistency(conf)
-    else:
-        validate_config_consistency(conf)
 
 
 def test_validate_ask_orderbook(default_conf, caplog) -> None:
     conf = deepcopy(default_conf)
-    conf['exit_pricing']['use_order_book'] = True
-    conf['exit_pricing']['order_book_min'] = 2
-    conf['exit_pricing']['order_book_max'] = 2
+    conf["exit_pricing"]["use_order_book"] = True
+    conf["exit_pricing"]["order_book_min"] = 2
+    conf["exit_pricing"]["order_book_max"] = 2
 
     validate_config_consistency(conf)
     assert log_has_re(r"DEPRECATED: Please use `order_book_top` instead of.*", caplog)
-    assert conf['exit_pricing']['order_book_top'] == 2
+    assert conf["exit_pricing"]["order_book_top"] == 2
 
-    conf['exit_pricing']['order_book_max'] = 5
+    conf["exit_pricing"]["order_book_max"] = 5
 
-    with pytest.raises(OperationalException,
-                       match=r"Using order_book_max != order_book_min in exit_pricing.*"):
+    with pytest.raises(
+        OperationalException, match=r"Using order_book_max != order_book_min in exit_pricing.*"
+    ):
         validate_config_consistency(conf)
 
 
 def test_validate_time_in_force(default_conf, caplog) -> None:
     conf = deepcopy(default_conf)
-    conf['order_time_in_force'] = {
-        'buy': 'gtc',
-        'sell': 'GTC',
+    conf["order_time_in_force"] = {
+        "buy": "gtc",
+        "sell": "GTC",
     }
     validate_config_consistency(conf)
     assert log_has_re(r"DEPRECATED: Using 'buy' and 'sell' for time_in_force is.*", caplog)
-    assert conf['order_time_in_force']['entry'] == 'gtc'
-    assert conf['order_time_in_force']['exit'] == 'GTC'
+    assert conf["order_time_in_force"]["entry"] == "gtc"
+    assert conf["order_time_in_force"]["exit"] == "GTC"
 
     conf = deepcopy(default_conf)
-    conf['order_time_in_force'] = {
-        'buy': 'GTC',
-        'sell': 'GTC',
+    conf["order_time_in_force"] = {
+        "buy": "GTC",
+        "sell": "GTC",
     }
-    conf['trading_mode'] = 'futures'
-    with pytest.raises(OperationalException,
-                       match=r"Please migrate your time_in_force settings .* 'entry' and 'exit'\."):
+    conf["trading_mode"] = "futures"
+    with pytest.raises(
+        OperationalException,
+        match=r"Please migrate your time_in_force settings .* 'entry' and 'exit'\.",
+    ):
         validate_config_consistency(conf)
 
 
 def test__validate_order_types(default_conf, caplog) -> None:
     conf = deepcopy(default_conf)
-    conf['order_types'] = {
-        'buy': 'limit',
-        'sell': 'market',
-        'forcesell': 'market',
-        'forcebuy': 'limit',
-        'stoploss': 'market',
-        'stoploss_on_exchange': False,
+    conf["order_types"] = {
+        "buy": "limit",
+        "sell": "market",
+        "forcesell": "market",
+        "forcebuy": "limit",
+        "stoploss": "market",
+        "stoploss_on_exchange": False,
     }
     validate_config_consistency(conf)
     assert log_has_re(r"DEPRECATED: Using 'buy' and 'sell' for order_types is.*", caplog)
-    assert conf['order_types']['entry'] == 'limit'
-    assert conf['order_types']['exit'] == 'market'
-    assert conf['order_types']['force_entry'] == 'limit'
-    assert 'buy' not in conf['order_types']
-    assert 'sell' not in conf['order_types']
-    assert 'forcebuy' not in conf['order_types']
-    assert 'forcesell' not in conf['order_types']
+    assert conf["order_types"]["entry"] == "limit"
+    assert conf["order_types"]["exit"] == "market"
+    assert conf["order_types"]["force_entry"] == "limit"
+    assert "buy" not in conf["order_types"]
+    assert "sell" not in conf["order_types"]
+    assert "forcebuy" not in conf["order_types"]
+    assert "forcesell" not in conf["order_types"]
 
     conf = deepcopy(default_conf)
-    conf['order_types'] = {
-        'buy': 'limit',
-        'sell': 'market',
-        'forcesell': 'market',
-        'forcebuy': 'limit',
-        'stoploss': 'market',
-        'stoploss_on_exchange': False,
+    conf["order_types"] = {
+        "buy": "limit",
+        "sell": "market",
+        "forcesell": "market",
+        "forcebuy": "limit",
+        "stoploss": "market",
+        "stoploss_on_exchange": False,
     }
-    conf['trading_mode'] = 'futures'
-    with pytest.raises(OperationalException,
-                       match=r"Please migrate your order_types settings to use the new wording\."):
+    conf["trading_mode"] = "futures"
+    with pytest.raises(
+        OperationalException,
+        match=r"Please migrate your order_types settings to use the new wording\.",
+    ):
         validate_config_consistency(conf)
 
 
 def test__validate_unfilledtimeout(default_conf, caplog) -> None:
     conf = deepcopy(default_conf)
-    conf['unfilledtimeout'] = {
-        'buy': 30,
-        'sell': 35,
+    conf["unfilledtimeout"] = {
+        "buy": 30,
+        "sell": 35,
     }
     validate_config_consistency(conf)
     assert log_has_re(r"DEPRECATED: Using 'buy' and 'sell' for unfilledtimeout is.*", caplog)
-    assert conf['unfilledtimeout']['entry'] == 30
-    assert conf['unfilledtimeout']['exit'] == 35
-    assert 'buy' not in conf['unfilledtimeout']
-    assert 'sell' not in conf['unfilledtimeout']
+    assert conf["unfilledtimeout"]["entry"] == 30
+    assert conf["unfilledtimeout"]["exit"] == 35
+    assert "buy" not in conf["unfilledtimeout"]
+    assert "sell" not in conf["unfilledtimeout"]
 
     conf = deepcopy(default_conf)
-    conf['unfilledtimeout'] = {
-        'buy': 30,
-        'sell': 35,
+    conf["unfilledtimeout"] = {
+        "buy": 30,
+        "sell": 35,
     }
-    conf['trading_mode'] = 'futures'
+    conf["trading_mode"] = "futures"
     with pytest.raises(
-            OperationalException,
-            match=r"Please migrate your unfilledtimeout settings to use the new wording\."):
+        OperationalException,
+        match=r"Please migrate your unfilledtimeout settings to use the new wording\.",
+    ):
         validate_config_consistency(conf)
 
 
 def test__validate_pricing_rules(default_conf, caplog) -> None:
     def_conf = deepcopy(default_conf)
-    del def_conf['entry_pricing']
-    del def_conf['exit_pricing']
+    del def_conf["entry_pricing"]
+    del def_conf["exit_pricing"]
 
-    def_conf['ask_strategy'] = {
-        'price_side': 'ask',
-        'use_order_book': True,
-        'bid_last_balance': 0.5
+    def_conf["ask_strategy"] = {
+        "price_side": "ask",
+        "use_order_book": True,
+        "bid_last_balance": 0.5,
     }
-    def_conf['bid_strategy'] = {
-        'price_side': 'bid',
-        'use_order_book': False,
-        'ask_last_balance': 0.7
+    def_conf["bid_strategy"] = {
+        "price_side": "bid",
+        "use_order_book": False,
+        "ask_last_balance": 0.7,
     }
     conf = deepcopy(def_conf)
 
     validate_config_consistency(conf)
-    assert log_has_re(
-        r"DEPRECATED: Using 'ask_strategy' and 'bid_strategy' is.*", caplog)
-    assert conf['exit_pricing']['price_side'] == 'ask'
-    assert conf['exit_pricing']['use_order_book'] is True
-    assert conf['exit_pricing']['price_last_balance'] == 0.5
-    assert conf['entry_pricing']['price_side'] == 'bid'
-    assert conf['entry_pricing']['use_order_book'] is False
-    assert conf['entry_pricing']['price_last_balance'] == 0.7
-    assert 'ask_strategy' not in conf
-    assert 'bid_strategy' not in conf
+    assert log_has_re(r"DEPRECATED: Using 'ask_strategy' and 'bid_strategy' is.*", caplog)
+    assert conf["exit_pricing"]["price_side"] == "ask"
+    assert conf["exit_pricing"]["use_order_book"] is True
+    assert conf["exit_pricing"]["price_last_balance"] == 0.5
+    assert conf["entry_pricing"]["price_side"] == "bid"
+    assert conf["entry_pricing"]["use_order_book"] is False
+    assert conf["entry_pricing"]["price_last_balance"] == 0.7
+    assert "ask_strategy" not in conf
+    assert "bid_strategy" not in conf
 
     conf = deepcopy(def_conf)
 
-    conf['trading_mode'] = 'futures'
+    conf["trading_mode"] = "futures"
     with pytest.raises(
-            OperationalException,
-            match=r"Please migrate your pricing settings to use the new wording\."):
+        OperationalException, match=r"Please migrate your pricing settings to use the new wording\."
+    ):
         validate_config_consistency(conf)
 
 
 def test__validate_freqai_include_timeframes(default_conf, caplog) -> None:
     conf = deepcopy(default_conf)
-    conf.update({
+    conf.update(
+        {
             "freqai": {
                 "enabled": True,
+                "identifier": "test-identifier",
                 "feature_parameters": {
                     "include_timeframes": ["1m", "5m"],
                     "include_corr_pairlist": [],
                 },
                 "data_split_parameters": {},
-                "model_training_parameters": {}
+                "model_training_parameters": {},
             }
-    })
+        }
+    )
     with pytest.raises(OperationalException, match=r"Main timeframe of .*"):
         validate_config_consistency(conf)
     # Validation pass
-    conf.update({'timeframe': '1m'})
+    conf.update({"timeframe": "1m"})
     validate_config_consistency(conf)
 
     # Ensure base timeframe is in include_timeframes
-    conf['freqai']['feature_parameters']['include_timeframes'] = ["5m", "15m"]
+    conf["freqai"]["feature_parameters"]["include_timeframes"] = ["5m", "15m"]
     validate_config_consistency(conf)
-    assert conf['freqai']['feature_parameters']['include_timeframes'] == ["1m", "5m", "15m"]
+    assert conf["freqai"]["feature_parameters"]["include_timeframes"] == ["1m", "5m", "15m"]
 
-    conf.update({'analyze_per_epoch': True})
-    with pytest.raises(OperationalException,
-                       match=r"Using analyze-per-epoch .* not supported with a FreqAI strategy."):
+    conf.update({"analyze_per_epoch": True})
+    with pytest.raises(
+        OperationalException,
+        match=r"Using analyze-per-epoch .* not supported with a FreqAI strategy.",
+    ):
         validate_config_consistency(conf)
 
 
 def test__validate_consumers(default_conf, caplog) -> None:
     conf = deepcopy(default_conf)
-    conf.update({
+    conf.update({"external_message_consumer": {"enabled": True, "producers": []}})
+    with pytest.raises(
+        OperationalException, match=r"You must specify at least 1 Producer to connect to\."
+    ):
+        validate_config_consistency(conf)
+
+    conf = deepcopy(default_conf)
+    conf.update(
+        {
             "external_message_consumer": {
                 "enabled": True,
-                "producers": []
-                }
-            })
-    with pytest.raises(OperationalException,
-                       match="You must specify at least 1 Producer to connect to."):
+                "producers": [
+                    {
+                        "name": "default",
+                        "host": "127.0.0.1",
+                        "port": 8081,
+                        "ws_token": "secret_ws_t0ken.",
+                    },
+                    {
+                        "name": "default",
+                        "host": "127.0.0.1",
+                        "port": 8080,
+                        "ws_token": "secret_ws_t0ken.",
+                    },
+                ],
+            }
+        }
+    )
+    with pytest.raises(
+        OperationalException, match=r"Producer names must be unique\. Duplicate: default"
+    ):
         validate_config_consistency(conf)
 
     conf = deepcopy(default_conf)
-    conf.update({
-        "external_message_consumer": {
-            "enabled": True,
-            "producers": [
-                {
-                    "name": "default",
-                    "host": "127.0.0.1",
-                    "port": 8081,
-                    "ws_token": "secret_ws_t0ken."
-                }, {
-                    "name": "default",
-                    "host": "127.0.0.1",
-                    "port": 8080,
-                    "ws_token": "secret_ws_t0ken."
-                }
-            ]}
-        })
-    with pytest.raises(OperationalException,
-                       match="Producer names must be unique. Duplicate: default"):
-        validate_config_consistency(conf)
-
-    conf = deepcopy(default_conf)
-    conf.update({
-        "process_only_new_candles": True,
-        "external_message_consumer": {
-            "enabled": True,
-            "producers": [
-                {
-                    "name": "default",
-                    "host": "127.0.0.1",
-                    "port": 8081,
-                    "ws_token": "secret_ws_t0ken."
-                }
-            ]}
-        })
+    conf.update(
+        {
+            "process_only_new_candles": True,
+            "external_message_consumer": {
+                "enabled": True,
+                "producers": [
+                    {
+                        "name": "default",
+                        "host": "127.0.0.1",
+                        "port": 8081,
+                        "ws_token": "secret_ws_t0ken.",
+                    }
+                ],
+            },
+        }
+    )
     validate_config_consistency(conf)
     assert log_has_re("To receive best performance with external data.*", caplog)
 
 
+def test__validate_orderflow(default_conf) -> None:
+    conf = deepcopy(default_conf)
+    conf["exchange"]["use_public_trades"] = True
+    with pytest.raises(
+        ConfigurationError,
+        match=r"Orderflow is a required configuration key when using public trades\.",
+    ):
+        validate_config_consistency(conf)
+
+    conf.update(
+        {
+            "orderflow": {
+                "scale": 0.5,
+                "stacked_imbalance_range": 3,
+                "imbalance_volume": 100,
+                "imbalance_ratio": 3,
+            }
+        }
+    )
+    # Should pass.
+    validate_config_consistency(conf)
+
+
+def test__validate_demo_trading(default_conf_usdt) -> None:
+    conf = deepcopy(default_conf_usdt)
+    validate_config_consistency(conf)
+    # explicitly set dry-run to clarify intent
+    conf["dry_run"] = True
+    conf["exchange"]["demo_trading"] = True
+
+    with pytest.raises(
+        ConfigurationError,
+        match=r"Demo trading cannot be used together with dry_run\.",
+    ):
+        validate_config_consistency(conf)
+    conf["dry_run"] = False
+    validate_config_consistency(conf)
+
+
+def test_validate_edge_removal(default_conf):
+    default_conf["edge"] = {
+        "enabled": True,
+    }
+    with pytest.raises(
+        ConfigurationError,
+        match=r"Edge is no longer supported and has been removed from Freqtrade with 2025\.6\.",
+    ):
+        validate_config_consistency(default_conf)
+
+
 def test_load_config_test_comments() -> None:
-    """
-    Load config with comments
-    """
+    """Load config with comments"""
     config_file = Path(__file__).parents[0] / "config_test_comments.json"
     conf = load_config_file(str(config_file))
 
@@ -1007,12 +1170,11 @@ def test_load_config_default_exchange(all_conf) -> None:
     config['exchange'] subtree has required options in it
     so it cannot be omitted in the config
     """
-    del all_conf['exchange']
+    del all_conf["exchange"]
 
-    assert 'exchange' not in all_conf
+    assert "exchange" not in all_conf
 
-    with pytest.raises(ValidationError,
-                       match=r"'exchange' is a required property"):
+    with pytest.raises(ConfigurationError, match=r"Missing required setting\(s\): exchange"):
         validate_config_schema(all_conf)
 
 
@@ -1021,69 +1183,68 @@ def test_load_config_default_exchange_name(all_conf) -> None:
     config['exchange']['name'] option is required
     so it cannot be omitted in the config
     """
-    del all_conf['exchange']['name']
+    del all_conf["exchange"]["name"]
 
-    assert 'name' not in all_conf['exchange']
+    assert "name" not in all_conf["exchange"]
 
-    with pytest.raises(ValidationError,
-                       match=r"'name' is a required property"):
+    with pytest.raises(ConfigurationError, match=r"exchange.name: Field required"):
         validate_config_schema(all_conf)
 
 
 def test_load_config_stoploss_exchange_limit_ratio(all_conf) -> None:
-    all_conf['order_types']['stoploss_on_exchange_limit_ratio'] = 1.15
+    all_conf["order_types"]["stoploss_on_exchange_limit_ratio"] = 1.15
 
-    with pytest.raises(ValidationError,
-                       match=r"1.15 is greater than the maximum"):
+    with pytest.raises(
+        ConfigurationError,
+        match=r"stoploss_on_exchange_limit_ratio: Input should be less than or equal to 1",
+    ):
         validate_config_schema(all_conf)
 
 
-@pytest.mark.parametrize("keys", [("exchange", "key", ""),
-                                  ("exchange", "secret", ""),
-                                  ("exchange", "password", ""),
-                                  ])
-def test_load_config_default_subkeys(all_conf, keys) -> None:
+@pytest.mark.parametrize(
+    "base,key,expected",
+    [
+        ("exchange", "secret", None),
+        ("exchange", "password", None),
+    ],
+)
+def test_load_config_default_subkeys(all_conf, base, key, expected) -> None:
     """
     Test for parameters with default values in sub-paths
     so they can be omitted in the config and the default value
     should is added to the config.
     """
-    # Get first level key
-    key = keys[0]
     # get second level key
-    subkey = keys[1]
+    subkey = key
 
-    del all_conf[key][subkey]
+    del all_conf[base][subkey]
 
-    assert subkey not in all_conf[key]
+    assert subkey not in all_conf[base]
 
     validate_config_schema(all_conf)
-    assert subkey in all_conf[key]
-    assert all_conf[key][subkey] == keys[2]
+    assert subkey in all_conf[base]
+    assert all_conf[base][subkey] == expected
 
 
 def test_pairlist_resolving():
-    arglist = [
-        'download-data',
-        '--pairs', 'ETH/BTC', 'XRP/BTC',
-        '--exchange', 'binance'
-    ]
+    arglist = ["download-data", "--pairs", "ETH/BTC", "XRP/BTC", "--exchange", "binance"]
 
     args = Arguments(arglist).get_parsed_arg()
 
     configuration = Configuration(args, RunMode.OTHER)
     config = configuration.get_config()
 
-    assert config['pairs'] == ['ETH/BTC', 'XRP/BTC']
-    assert config['exchange']['pair_whitelist'] == ['ETH/BTC', 'XRP/BTC']
-    assert config['exchange']['name'] == 'binance'
+    assert config["pairs"] == ["ETH/BTC", "XRP/BTC"]
+    assert config["exchange"]["pair_whitelist"] == ["ETH/BTC", "XRP/BTC"]
+    assert config["exchange"]["name"] == "binance"
 
 
 def test_pairlist_resolving_with_config(mocker, default_conf):
     patched_configuration_load_config_file(mocker, default_conf)
     arglist = [
-        'download-data',
-        '--config', 'config.json',
+        "download-data",
+        "--config",
+        "config.json",
     ]
 
     args = Arguments(arglist).get_parsed_arg()
@@ -1091,14 +1252,17 @@ def test_pairlist_resolving_with_config(mocker, default_conf):
     configuration = Configuration(args)
     config = configuration.get_config()
 
-    assert config['pairs'] == default_conf['exchange']['pair_whitelist']
-    assert config['exchange']['name'] == default_conf['exchange']['name']
+    assert config["pairs"] == default_conf["exchange"]["pair_whitelist"]
+    assert config["exchange"]["name"] == default_conf["exchange"]["name"]
 
     # Override pairs
     arglist = [
-        'download-data',
-        '--config', 'config.json',
-        '--pairs', 'ETH/BTC', 'XRP/BTC',
+        "download-data",
+        "--config",
+        "config.json",
+        "--pairs",
+        "ETH/BTC",
+        "XRP/BTC",
     ]
 
     args = Arguments(arglist).get_parsed_arg()
@@ -1106,36 +1270,40 @@ def test_pairlist_resolving_with_config(mocker, default_conf):
     configuration = Configuration(args)
     config = configuration.get_config()
 
-    assert config['pairs'] == ['ETH/BTC', 'XRP/BTC']
-    assert config['exchange']['name'] == default_conf['exchange']['name']
+    assert config["pairs"] == ["ETH/BTC", "XRP/BTC"]
+    assert config["exchange"]["name"] == default_conf["exchange"]["name"]
 
 
 def test_pairlist_resolving_with_config_pl(mocker, default_conf):
     patched_configuration_load_config_file(mocker, default_conf)
 
     arglist = [
-        'download-data',
-        '--config', 'config.json',
-        '--pairs-file', 'tests/testdata/pairs.json',
+        "download-data",
+        "--config",
+        "config.json",
+        "--pairs-file",
+        "tests/testdata/pairs.json",
     ]
 
     args = Arguments(arglist).get_parsed_arg()
 
     configuration = Configuration(args)
     config = configuration.get_config()
-    assert len(config['pairs']) == 23
-    assert 'ETH/BTC' in config['pairs']
-    assert 'XRP/BTC' in config['pairs']
-    assert config['exchange']['name'] == default_conf['exchange']['name']
+    assert len(config["pairs"]) == 23
+    assert "ETH/BTC" in config["pairs"]
+    assert "XRP/BTC" in config["pairs"]
+    assert config["exchange"]["name"] == default_conf["exchange"]["name"]
 
 
 def test_pairlist_resolving_with_config_pl_not_exists(mocker, default_conf):
     patched_configuration_load_config_file(mocker, default_conf)
 
     arglist = [
-        'download-data',
-        '--config', 'config.json',
-        '--pairs-file', 'tests/testdata/pairs_doesnotexist.json',
+        "download-data",
+        "--config",
+        "config.json",
+        "--pairs-file",
+        "tests/testdata/pairs_doesnotexist.json",
     ]
 
     args = Arguments(arglist).get_parsed_arg()
@@ -1145,34 +1313,41 @@ def test_pairlist_resolving_with_config_pl_not_exists(mocker, default_conf):
         configuration.get_config()
 
 
-def test_pairlist_resolving_fallback(mocker, tmpdir):
+def test_pairlist_resolving_fallback(mocker, tmp_path):
     mocker.patch.object(Path, "exists", MagicMock(return_value=True))
     mocker.patch.object(Path, "open", MagicMock(return_value=MagicMock()))
-    mocker.patch("freqtrade.configuration.configuration.load_file",
-                 MagicMock(return_value=['XRP/BTC', 'ETH/BTC']))
-    arglist = [
-        'download-data',
-        '--exchange', 'binance'
-    ]
+    mocker.patch(
+        "freqtrade.configuration.configuration.load_file",
+        MagicMock(return_value=["XRP/BTC", "ETH/BTC"]),
+    )
+    arglist = ["download-data", "--exchange", "binance"]
 
     args = Arguments(arglist).get_parsed_arg()
     # Fix flaky tests if config.json exists
-    args['config'] = None
+    args["config"] = None
 
     configuration = Configuration(args, RunMode.OTHER)
     config = configuration.get_config()
 
-    assert config['pairs'] == ['ETH/BTC', 'XRP/BTC']
-    assert config['exchange']['name'] == 'binance'
-    assert config['datadir'] == Path(tmpdir) / "user_data/data/binance"
+    assert config["pairs"] == ["ETH/BTC", "XRP/BTC"]
+    assert config["exchange"]["name"] == "binance"
+    assert config["datadir"] == tmp_path / "user_data/data/binance"
 
 
-@pytest.mark.parametrize("setting", [
-    ("webhook", "webhookbuy", 'testWEbhook',
-     "webhook", "webhookentry", 'testWEbhook'),
-    ("ask_strategy", "ignore_buying_expired_candle_after", 5,
-     None, "ignore_buying_expired_candle_after", 6),
-])
+@pytest.mark.parametrize(
+    "setting",
+    [
+        ("webhook", "webhookbuy", "testWEbhook", "webhook", "webhookentry", "testWEbhook"),
+        (
+            "ask_strategy",
+            "ignore_buying_expired_candle_after",
+            5,
+            None,
+            "ignore_buying_expired_candle_after",
+            6,
+        ),
+    ],
+)
 def test_process_temporary_deprecated_settings(mocker, default_conf, setting, caplog):
     patched_configuration_load_config_file(mocker, default_conf)
 
@@ -1190,7 +1365,7 @@ def test_process_temporary_deprecated_settings(mocker, default_conf, setting, ca
         default_conf[setting[4]] = setting[5]
 
     # New and deprecated settings are conflicting ones
-    with pytest.raises(OperationalException, match=r'DEPRECATED'):
+    with pytest.raises(OperationalException, match=r"DEPRECATED"):
         process_temporary_deprecated_settings(default_conf)
 
     caplog.clear()
@@ -1202,7 +1377,7 @@ def test_process_temporary_deprecated_settings(mocker, default_conf, setting, ca
         del default_conf[setting[4]]
 
     process_temporary_deprecated_settings(default_conf)
-    assert log_has_re('DEPRECATED', caplog)
+    assert log_has_re("DEPRECATED", caplog)
     # The value of the new setting shall have been set to the
     # value of the deprecated one
     if setting[3]:
@@ -1211,11 +1386,14 @@ def test_process_temporary_deprecated_settings(mocker, default_conf, setting, ca
         assert default_conf[setting[4]] == setting[2]
 
 
-@pytest.mark.parametrize("setting", [
-    ("experimental", "use_sell_signal", False),
-    ("experimental", "sell_profit_only", True),
-    ("experimental", "ignore_roi_if_buy_signal", True),
-])
+@pytest.mark.parametrize(
+    "setting",
+    [
+        ("experimental", "use_sell_signal", False),
+        ("experimental", "sell_profit_only", True),
+        ("experimental", "ignore_roi_if_buy_signal", True),
+    ],
+)
 def test_process_removed_settings(mocker, default_conf, setting):
     patched_configuration_load_config_file(mocker, default_conf)
 
@@ -1226,21 +1404,8 @@ def test_process_removed_settings(mocker, default_conf, setting):
     default_conf[setting[0]][setting[1]] = setting[2]
 
     # New and deprecated settings are conflicting ones
-    with pytest.raises(OperationalException,
-                       match=r'Setting .* has been moved'):
+    with pytest.raises(OperationalException, match=r"Setting .* has been moved"):
         process_temporary_deprecated_settings(default_conf)
-
-
-def test_process_deprecated_setting_edge(mocker, edge_conf):
-    patched_configuration_load_config_file(mocker, edge_conf)
-    edge_conf.update({'edge': {
-        'enabled': True,
-        'capital_available_percentage': 0.5,
-    }})
-
-    with pytest.raises(OperationalException,
-                       match=r"DEPRECATED.*Using 'edge.capital_available_percentage'*"):
-        process_temporary_deprecated_settings(edge_conf)
 
 
 def test_check_conflicting_settings(mocker, default_conf, caplog):
@@ -1248,40 +1413,40 @@ def test_check_conflicting_settings(mocker, default_conf, caplog):
 
     # Create sections for new and deprecated settings
     # (they may not exist in the config)
-    default_conf['sectionA'] = {}
-    default_conf['sectionB'] = {}
+    default_conf["sectionA"] = {}
+    default_conf["sectionB"] = {}
     # Assign new setting
-    default_conf['sectionA']['new_setting'] = 'valA'
+    default_conf["sectionA"]["new_setting"] = "valA"
     # Assign deprecated setting
-    default_conf['sectionB']['deprecated_setting'] = 'valB'
+    default_conf["sectionB"]["deprecated_setting"] = "valB"
 
     # New and deprecated settings are conflicting ones
-    with pytest.raises(OperationalException, match=r'DEPRECATED'):
-        check_conflicting_settings(default_conf,
-                                   'sectionB', 'deprecated_setting',
-                                   'sectionA', 'new_setting')
+    with pytest.raises(OperationalException, match=r"DEPRECATED"):
+        check_conflicting_settings(
+            default_conf, "sectionB", "deprecated_setting", "sectionA", "new_setting"
+        )
 
     caplog.clear()
 
     # Delete new setting (deprecated exists)
-    del default_conf['sectionA']['new_setting']
-    check_conflicting_settings(default_conf,
-                               'sectionB', 'deprecated_setting',
-                               'sectionA', 'new_setting')
-    assert not log_has_re('DEPRECATED', caplog)
-    assert 'new_setting' not in default_conf['sectionA']
+    del default_conf["sectionA"]["new_setting"]
+    check_conflicting_settings(
+        default_conf, "sectionB", "deprecated_setting", "sectionA", "new_setting"
+    )
+    assert not log_has_re("DEPRECATED", caplog)
+    assert "new_setting" not in default_conf["sectionA"]
 
     caplog.clear()
 
     # Assign new setting
-    default_conf['sectionA']['new_setting'] = 'valA'
+    default_conf["sectionA"]["new_setting"] = "valA"
     # Delete deprecated setting
-    del default_conf['sectionB']['deprecated_setting']
-    check_conflicting_settings(default_conf,
-                               'sectionB', 'deprecated_setting',
-                               'sectionA', 'new_setting')
-    assert not log_has_re('DEPRECATED', caplog)
-    assert default_conf['sectionA']['new_setting'] == 'valA'
+    del default_conf["sectionB"]["deprecated_setting"]
+    check_conflicting_settings(
+        default_conf, "sectionB", "deprecated_setting", "sectionA", "new_setting"
+    )
+    assert not log_has_re("DEPRECATED", caplog)
+    assert default_conf["sectionA"]["new_setting"] == "valA"
 
 
 def test_process_deprecated_setting(mocker, default_conf, caplog):
@@ -1289,56 +1454,54 @@ def test_process_deprecated_setting(mocker, default_conf, caplog):
 
     # Create sections for new and deprecated settings
     # (they may not exist in the config)
-    default_conf['sectionA'] = {}
-    default_conf['sectionB'] = {}
+    default_conf["sectionA"] = {}
+    default_conf["sectionB"] = {}
     # Assign deprecated setting
-    default_conf['sectionB']['deprecated_setting'] = 'valB'
+    default_conf["sectionB"]["deprecated_setting"] = "valB"
 
     # Both new and deprecated settings exists
-    process_deprecated_setting(default_conf,
-                               'sectionB', 'deprecated_setting',
-                               'sectionA', 'new_setting')
-    assert log_has_re('DEPRECATED', caplog)
+    process_deprecated_setting(
+        default_conf, "sectionB", "deprecated_setting", "sectionA", "new_setting"
+    )
+    assert log_has_re("DEPRECATED", caplog)
     # The value of the new setting shall have been set to the
     # value of the deprecated one
-    assert default_conf['sectionA']['new_setting'] == 'valB'
+    assert default_conf["sectionA"]["new_setting"] == "valB"
     # Old setting is removed
-    assert 'deprecated_setting' not in default_conf['sectionB']
+    assert "deprecated_setting" not in default_conf["sectionB"]
 
     caplog.clear()
 
     # Delete new setting (deprecated exists)
-    del default_conf['sectionA']['new_setting']
-    default_conf['sectionB']['deprecated_setting'] = 'valB'
-    process_deprecated_setting(default_conf,
-                               'sectionB', 'deprecated_setting',
-                               'sectionA', 'new_setting')
-    assert log_has_re('DEPRECATED', caplog)
+    del default_conf["sectionA"]["new_setting"]
+    default_conf["sectionB"]["deprecated_setting"] = "valB"
+    process_deprecated_setting(
+        default_conf, "sectionB", "deprecated_setting", "sectionA", "new_setting"
+    )
+    assert log_has_re("DEPRECATED", caplog)
     # The value of the new setting shall have been set to the
     # value of the deprecated one
-    assert default_conf['sectionA']['new_setting'] == 'valB'
+    assert default_conf["sectionA"]["new_setting"] == "valB"
 
     caplog.clear()
 
     # Assign new setting
-    default_conf['sectionA']['new_setting'] = 'valA'
+    default_conf["sectionA"]["new_setting"] = "valA"
     # Delete deprecated setting
-    default_conf['sectionB'].pop('deprecated_setting', None)
-    process_deprecated_setting(default_conf,
-                               'sectionB', 'deprecated_setting',
-                               'sectionA', 'new_setting')
-    assert not log_has_re('DEPRECATED', caplog)
-    assert default_conf['sectionA']['new_setting'] == 'valA'
+    default_conf["sectionB"].pop("deprecated_setting", None)
+    process_deprecated_setting(
+        default_conf, "sectionB", "deprecated_setting", "sectionA", "new_setting"
+    )
+    assert not log_has_re("DEPRECATED", caplog)
+    assert default_conf["sectionA"]["new_setting"] == "valA"
 
     caplog.clear()
     # Test moving to root
-    default_conf['sectionB']['deprecated_setting2'] = "DeadBeef"
-    process_deprecated_setting(default_conf,
-                               'sectionB', 'deprecated_setting2',
-                               None, 'new_setting')
+    default_conf["sectionB"]["deprecated_setting2"] = "DeadBeef"
+    process_deprecated_setting(default_conf, "sectionB", "deprecated_setting2", None, "new_setting")
 
-    assert log_has_re('DEPRECATED', caplog)
-    assert default_conf['new_setting']
+    assert log_has_re("DEPRECATED", caplog)
+    assert default_conf["new_setting"]
 
 
 def test_process_removed_setting(mocker, default_conf, caplog):
@@ -1346,23 +1509,18 @@ def test_process_removed_setting(mocker, default_conf, caplog):
 
     # Create sections for new and deprecated settings
     # (they may not exist in the config)
-    default_conf['sectionA'] = {}
-    default_conf['sectionB'] = {}
+    default_conf["sectionA"] = {}
+    default_conf["sectionB"] = {}
     # Assign new setting
-    default_conf['sectionB']['somesetting'] = 'valA'
+    default_conf["sectionB"]["somesetting"] = "valA"
 
     # Only new setting exists (nothing should happen)
-    process_removed_setting(default_conf,
-                            'sectionA', 'somesetting',
-                            'sectionB', 'somesetting')
+    process_removed_setting(default_conf, "sectionA", "somesetting", "sectionB", "somesetting")
     # Assign removed setting
-    default_conf['sectionA']['somesetting'] = 'valB'
+    default_conf["sectionA"]["somesetting"] = "valB"
 
-    with pytest.raises(OperationalException,
-                       match=r"Setting .* has been moved"):
-        process_removed_setting(default_conf,
-                                'sectionA', 'somesetting',
-                                'sectionB', 'somesetting')
+    with pytest.raises(OperationalException, match=r"Setting .* has been moved"):
+        process_removed_setting(default_conf, "sectionA", "somesetting", "sectionB", "somesetting")
 
 
 def test_process_deprecated_ticker_interval(default_conf, caplog):
@@ -1372,10 +1530,11 @@ def test_process_deprecated_ticker_interval(default_conf, caplog):
     process_temporary_deprecated_settings(config)
     assert not log_has(message, caplog)
 
-    del config['timeframe']
-    config['ticker_interval'] = '15m'
-    with pytest.raises(OperationalException,
-                       match=r"DEPRECATED: 'ticker_interval' detected. Please use.*"):
+    del config["timeframe"]
+    config["ticker_interval"] = "15m"
+    with pytest.raises(
+        OperationalException, match=r"DEPRECATED: 'ticker_interval' detected. Please use.*"
+    ):
         process_temporary_deprecated_settings(config)
 
 
@@ -1385,105 +1544,115 @@ def test_process_deprecated_protections(default_conf, caplog):
     process_temporary_deprecated_settings(config)
     assert not log_has(message, caplog)
 
-    config['protections'] = []
-    process_temporary_deprecated_settings(config)
-    assert log_has(message, caplog)
+    config["protections"] = []
+    with pytest.raises(ConfigurationError, match=message):
+        process_temporary_deprecated_settings(config)
 
 
 def test_flat_vars_to_nested_dict(caplog):
-
     test_args = {
-        'FREQTRADE__EXCHANGE__SOME_SETTING': 'true',
-        'FREQTRADE__EXCHANGE__SOME_FALSE_SETTING': 'false',
-        'FREQTRADE__EXCHANGE__CONFIG__whatever': 'sometime',
-        'FREQTRADE__EXIT_PRICING__PRICE_SIDE': 'bid',
-        'FREQTRADE__EXIT_PRICING__cccc': '500',
-        'FREQTRADE__STAKE_AMOUNT': '200.05',
-        'FREQTRADE__TELEGRAM__CHAT_ID': '2151',
-        'NOT_RELEVANT': '200.0',  # Will be ignored
+        "FREQTRADE__EXCHANGE__SOME_SETTING": "true",
+        "FREQTRADE__EXCHANGE__SOME_FALSE_SETTING": "false",
+        "FREQTRADE__EXCHANGE__CONFIG__whatEver": "sometime",  # Lowercased
+        # Preserve case for ccxt_config
+        "FREQTRADE__EXCHANGE__CCXT_CONFIG__httpsProxy": "something",
+        "FREQTRADE__EXIT_PRICING__PRICE_SIDE": "bid",
+        "FREQTRADE__EXIT_PRICING__cccc": "500",
+        "FREQTRADE__STAKE_AMOUNT": "200.05",
+        "FREQTRADE__TELEGRAM__CHAT_ID": "2151",
+        "NOT_RELEVANT": "200.0",  # Will be ignored
+        "FREQTRADE__ARRAY": '[{"name":"default","host":"xxx"}]',
+        "FREQTRADE__EXCHANGE__PAIR_WHITELIST": '["BTC/USDT", "ETH/USDT"]',
+        # Fails due to trailing comma
+        "FREQTRADE__ARRAY_TRAIL_COMMA": '[{"name":"default","host":"xxx",}]',
+        # Object fails
+        "FREQTRADE__OBJECT": '{"name":"default","host":"xxx"}',
     }
     expected = {
-        'stake_amount': 200.05,
-        'exit_pricing': {
-            'price_side': 'bid',
-            'cccc': 500,
+        "stake_amount": 200.05,
+        "exit_pricing": {
+            "price_side": "bid",
+            "cccc": 500,
         },
-        'exchange': {
-            'config': {
-                'whatever': 'sometime',
+        "exchange": {
+            "config": {
+                "whatever": "sometime",
             },
-            'some_setting': True,
-            'some_false_setting': False,
+            "ccxt_config": {
+                "httpsProxy": "something",
+            },
+            "some_setting": True,
+            "some_false_setting": False,
+            "pair_whitelist": ["BTC/USDT", "ETH/USDT"],
         },
-        'telegram': {
-            'chat_id': '2151'
-        }
+        "telegram": {"chat_id": "2151"},
+        "array": [{"name": "default", "host": "xxx"}],
+        "object": '{"name":"default","host":"xxx"}',
+        "array_trail_comma": '[{"name":"default","host":"xxx",}]',
     }
-    res = flat_vars_to_nested_dict(test_args, ENV_VAR_PREFIX)
+    res = _flat_vars_to_nested_dict(test_args, ENV_VAR_PREFIX)
     assert res == expected
 
     assert log_has("Loading variable 'FREQTRADE__EXCHANGE__SOME_SETTING'", caplog)
     assert not log_has("Loading variable 'NOT_RELEVANT'", caplog)
 
 
-def test_setup_hyperopt_freqai(mocker, default_conf, caplog) -> None:
+def test_setup_hyperopt_freqai(mocker, default_conf) -> None:
     patched_configuration_load_config_file(mocker, default_conf)
+    mocker.patch("freqtrade.configuration.configuration.create_datadir", lambda c, x: x)
     mocker.patch(
-        'freqtrade.configuration.configuration.create_datadir',
-        lambda c, x: x
-    )
-    mocker.patch(
-        'freqtrade.configuration.configuration.create_userdata_dir',
-        lambda x, *args, **kwargs: Path(x)
+        "freqtrade.configuration.configuration.create_userdata_dir",
+        lambda x, *args, **kwargs: Path(x),
     )
     arglist = [
-        'hyperopt',
-        '--config', 'config.json',
-        '--strategy', CURRENT_TEST_STRATEGY,
-        '--timerange', '20220801-20220805',
+        "hyperopt",
+        "--config",
+        "config.json",
+        "--strategy",
+        CURRENT_TEST_STRATEGY,
+        "--timerange",
+        "20220801-20220805",
         "--freqaimodel",
         "LightGBMRegressorMultiTarget",
-        "--analyze-per-epoch"
+        "--analyze-per-epoch",
     ]
 
     args = Arguments(arglist).get_parsed_arg()
 
     configuration = Configuration(args)
     config = configuration.get_config()
-    config['freqai'] = {
-        "enabled": True
-    }
+    config["freqai"] = {"enabled": True}
     with pytest.raises(
         OperationalException, match=r".*analyze-per-epoch parameter is not supported.*"
     ):
         validate_config_consistency(config)
 
 
-def test_setup_freqai_backtesting(mocker, default_conf, caplog) -> None:
+def test_setup_freqai_backtesting(mocker, default_conf) -> None:
     patched_configuration_load_config_file(mocker, default_conf)
+    mocker.patch("freqtrade.configuration.configuration.create_datadir", lambda c, x: x)
     mocker.patch(
-        'freqtrade.configuration.configuration.create_datadir',
-        lambda c, x: x
-    )
-    mocker.patch(
-        'freqtrade.configuration.configuration.create_userdata_dir',
-        lambda x, *args, **kwargs: Path(x)
+        "freqtrade.configuration.configuration.create_userdata_dir",
+        lambda x, *args, **kwargs: Path(x),
     )
     arglist = [
-        'backtesting',
-        '--config', 'config.json',
-        '--strategy', CURRENT_TEST_STRATEGY,
-        '--timerange', '20220801-20220805',
+        "backtesting",
+        "--config",
+        "config.json",
+        "--strategy",
+        CURRENT_TEST_STRATEGY,
+        "--timerange",
+        "20220801-20220805",
         "--freqaimodel",
         "LightGBMRegressorMultiTarget",
-        "--freqai-backtest-live-models"
+        "--freqai-backtest-live-models",
     ]
 
     args = Arguments(arglist).get_parsed_arg()
 
     configuration = Configuration(args)
     config = configuration.get_config()
-    config['runmode'] = RunMode.BACKTEST
+    config["runmode"] = RunMode.BACKTEST
 
     with pytest.raises(
         OperationalException, match=r".*--freqai-backtest-live-models parameter is only.*"
@@ -1491,18 +1660,146 @@ def test_setup_freqai_backtesting(mocker, default_conf, caplog) -> None:
         validate_config_consistency(config)
 
     conf = deepcopy(config)
-    conf['freqai'] = {
-        "enabled": True
-    }
+    conf["freqai"] = {"enabled": True}
     with pytest.raises(
         OperationalException, match=r".* timerange parameter is not supported with .*"
     ):
         validate_config_consistency(conf)
 
-    conf['timerange'] = None
-    conf['freqai_backtest_live_models'] = False
+    conf["timerange"] = None
+    conf["freqai_backtest_live_models"] = False
 
     with pytest.raises(
         OperationalException, match=r".* pass --timerange if you intend to use FreqAI .*"
     ):
         validate_config_consistency(conf)
+
+
+def test_sanitize_config(default_conf_usdt):
+    assert default_conf_usdt["exchange"]["api_key"] != "REDACTED"
+    res = sanitize_config(default_conf_usdt)
+    # Didn't modify original dict
+    assert default_conf_usdt["exchange"]["api_key"] != "REDACTED"
+    assert "accountId" not in default_conf_usdt["exchange"]
+
+    assert res["exchange"]["api_key"] == "REDACTED"
+    assert res["exchange"]["secret"] == "REDACTED"
+    # Didn't add a non-existing key
+    assert "accountId" not in res["exchange"]
+
+    res = sanitize_config(default_conf_usdt, show_sensitive=True)
+    assert res["exchange"]["api_key"] == default_conf_usdt["exchange"]["api_key"]
+    assert res["exchange"]["secret"] == default_conf_usdt["exchange"]["secret"]
+
+
+def test_sanitize_config_empty_values():
+    config = {
+        "exchange": {"api_key": "", "secret": None, "ccxt_config": {"apiKey": None}},
+        "telegram": {"token": ""},
+        "pairlists": [{"method": "RemotePairList", "bearer_token": ""}],
+    }
+
+    # Unset credentials are not hidden - there's nothing to hide.
+    assert sanitize_config(config) == config
+
+
+def test_sanitize_config_nested_tokens():
+    config = {
+        "external_message_consumer": {
+            "producers": [{"name": "producer", "host": "localhost", "ws_token": "producer-token"}]
+        },
+        "pairlists": [
+            {"method": "StaticPairList"},
+            {"method": "RemotePairList", "bearer_token": "pairlist-token"},
+        ],
+    }
+    original_config = deepcopy(config)
+
+    result = sanitize_config(config)
+
+    assert result["external_message_consumer"]["producers"] == [
+        {"name": "producer", "host": "localhost", "ws_token": "REDACTED"}
+    ]
+    assert result["pairlists"] == [
+        {"method": "StaticPairList"},
+        {"method": "RemotePairList", "bearer_token": "REDACTED"},
+    ]
+    assert config == original_config
+    assert sanitize_config(config, show_sensitive=True) == original_config
+
+
+@pytest.mark.parametrize("ccxt_section", ["ccxt_config", "ccxt_sync_config", "ccxt_async_config"])
+def test_sanitize_config_ccxt_credentials(ccxt_section):
+    # Ensure all possible "requiredCredentials" variants are sanitized
+    # ccxt also accepts the snake_case variant of each key (apiKey -> api_key)
+    credential_keys = {
+        variant
+        for key in ccxt.Exchange.requiredCredentials
+        for variant in (key, re.sub(r"(?<!^)(?=[A-Z])", "_", key).lower())
+    }
+    config = {
+        "exchange": {
+            "name": "binance",
+            ccxt_section: {key: f"{key}-value" for key in credential_keys} | {"timeout": 5000},
+        }
+    }
+    original_config = deepcopy(config)
+
+    result = sanitize_config(config)
+
+    for key in credential_keys:
+        assert result["exchange"][ccxt_section][key] == "REDACTED"
+    assert result["exchange"][ccxt_section]["timeout"] == 5000
+    assert config == original_config
+
+
+def test_remove_exchange_credentials(default_conf) -> None:
+    conf = deepcopy(default_conf)
+    remove_exchange_credentials(conf["exchange"], False)
+
+    assert conf["exchange"]["api_key"] is not None
+    assert conf["exchange"]["secret"] is not None
+
+    remove_exchange_credentials(conf["exchange"], True)
+    assert conf["exchange"]["api_key"] is None
+    assert conf["exchange"]["secret"] is None
+    assert conf["exchange"].get("password") is None
+    assert conf["exchange"].get("uid") is None
+
+
+def test_remove_exchange_credentials_ccxt_config() -> None:
+    exchange_config = {
+        "name": "binance",
+        "api_key": "key",
+        "ccxt_config": {"apiKey": "ccxt-key", "secret": "ccxt-secret", "timeout": 5000},
+        "ccxt_async_config": {"password": "ccxt-password"},
+    }
+    remove_exchange_credentials(exchange_config, False)
+    assert exchange_config["ccxt_config"]["apiKey"] == "ccxt-key"
+
+    remove_exchange_credentials(exchange_config, True)
+    assert exchange_config["api_key"] is None
+    assert exchange_config["ccxt_config"] == {"apiKey": None, "secret": None, "timeout": 5000}
+    assert exchange_config["ccxt_async_config"] == {"password": None}
+    # Didn't add non-existing sections
+    assert "ccxt_sync_config" not in exchange_config
+
+
+@pytest.mark.parametrize(
+    "trading_mode,informative_exchanges,expected",
+    [
+        ("futures", {}, CandleType.FUTURES),
+        ("futures", {"coinbase": {"trading_mode": "spot"}}, CandleType.SPOT),
+        ("spot", {"coinbase": {"trading_mode": "futures"}}, CandleType.FUTURES),
+        # Settings for other exchanges don't apply
+        ("futures", {"kraken": {"trading_mode": "spot"}}, CandleType.FUTURES),
+        ("futures", {"coinbase": {"ccxt_config": {}}}, CandleType.FUTURES),
+        ("margin", {}, CandleType.SPOT),
+        (None, {}, CandleType.SPOT),
+    ],
+)
+def test_get_informative_candle_type_def(trading_mode, informative_exchanges, expected) -> None:
+    config = {"informative_exchanges": informative_exchanges}
+    if trading_mode:
+        config["trading_mode"] = trading_mode
+    assert get_informative_candle_type_def(config, "coinbase") == expected

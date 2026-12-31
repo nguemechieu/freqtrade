@@ -2,9 +2,8 @@ from enum import Enum
 
 
 class BacktestState(Enum):
-    """
-    Bot application states
-    """
+    """Bot application states"""
+
     STARTUP = 1
     DATALOAD = 2
     ANALYZE = 3

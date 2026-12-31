@@ -15,7 +15,6 @@ user_data/notebooks/*
 freqtrade-plot.html
 freqtrade-profit-plot.html
 freqtrade/rpc/api_server/ui/*
-build_helpers/ta-lib/*
 
 # Macos related
 .DS_Store
@@ -94,6 +93,13 @@ site/
 # PyBuilder
 target/
 
+# AI Agents
+*.local.md
+.cursor/
+.codex/
+.claude/*.local.json
+.claude/**/*.log
+
 # Jupyter Notebook
 *.ipynb_checkpoints
 
@@ -105,13 +111,13 @@ target/
 .idea
 .vscode
 
-.pytest_cache/
-.mypy_cache/
+.*_cache/
 
 #exceptions
 !*.gitkeep
 !config_examples/config_binance.example.json
-!config_examples/config_bittrex.example.json
 !config_examples/config_full.example.json
 !config_examples/config_kraken.example.json
 !config_examples/config_freqai.example.json
+
+docker-compose-*.yml

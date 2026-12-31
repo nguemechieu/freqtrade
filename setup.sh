@@ -6,6 +6,10 @@ function echo_block() {
     echo $1
     echo "----------------------------"
 }
+UV=false
+# Supported Python minor versions (order matters for detection)
+SUPPORTED_MINOR_VERS=(15 14 13 12)
+SUPPORTED_PY_VERSIONS="3.12, 3.13, 3.14 and 3.15"
 
 function check_installed_pip() {
    ${PYTHON} -m pip > /dev/null
@@ -24,19 +28,27 @@ function check_installed_python() {
         echo "You can do this by running 'deactivate'."
         exit 2
     fi
+    if [ -x "$(command -v uv)" ]; then
+        echo "uv detected — using it instead of pip for faster installation."
+        PIP="uv pip"
+        PYTHON="python3.13"
+        UV=true
+        return
+    fi
 
-    for v in 11 10 9
+    for v in "${SUPPORTED_MINOR_VERS[@]}"
     do
         PYTHON="python3.${v}"
         which $PYTHON
         if [ $? -eq 0 ]; then
             echo "using ${PYTHON}"
             check_installed_pip
+            PIP="${PYTHON} -m pip"
             return
         fi
     done
 
-    echo "No usable python found. Please make sure to have python3.9 or newer installed."
+    echo "No usable python found. Supported versions are: ${SUPPORTED_PY_VERSIONS}. Please install one of these."
     exit 1
 }
 
@@ -49,7 +61,7 @@ function updateenv() {
     source .venv/bin/activate
     SYS_ARCH=$(uname -m)
     echo "pip install in-progress. Please wait..."
-    ${PYTHON} -m pip install --upgrade pip wheel setuptools
+    ${PIP} install --upgrade pip wheel setuptools
     REQUIREMENTS_HYPEROPT=""
     REQUIREMENTS_PLOT=""
     REQUIREMENTS_FREQAI=""
@@ -70,7 +82,7 @@ function updateenv() {
         fi
         if [ "${SYS_ARCH}" == "armv7l" ] || [ "${SYS_ARCH}" == "armv6l" ]; then
             echo "Detected Raspberry, installing cython, skipping hyperopt installation."
-            ${PYTHON} -m pip install --upgrade cython
+            ${PIP} install --upgrade cython
         else
             # Is not Raspberry
             read -p "Do you want to install hyperopt dependencies [y/N]? "
@@ -83,7 +95,7 @@ function updateenv() {
         read -p "Do you want to install dependencies for freqai [y/N]? "
         if [[ $REPLY =~ ^[Yy]$ ]]
         then
-            REQUIREMENTS_FREQAI="-r requirements-freqai.txt --use-pep517"
+            REQUIREMENTS_FREQAI="-r requirements-freqai.txt"
             read -p "Do you also want dependencies for freqai-rl or PyTorch (~700mb additional space required) [y/N]? "
             if [[ $REPLY =~ ^[Yy]$ ]]
             then
@@ -91,14 +103,13 @@ function updateenv() {
             fi
         fi
     fi
-    install_talib
 
-    ${PYTHON} -m pip install --upgrade -r ${REQUIREMENTS} ${REQUIREMENTS_HYPEROPT} ${REQUIREMENTS_PLOT} ${REQUIREMENTS_FREQAI} ${REQUIREMENTS_FREQAI_RL}
+    ${PIP} install --upgrade -r ${REQUIREMENTS} ${REQUIREMENTS_HYPEROPT} ${REQUIREMENTS_PLOT} ${REQUIREMENTS_FREQAI} ${REQUIREMENTS_FREQAI_RL}
     if [ $? -ne 0 ]; then
         echo "Failed installing dependencies"
         exit 1
     fi
-    ${PYTHON} -m pip install -e .
+    ${PIP} install -e .
     if [ $? -ne 0 ]; then
         echo "Failed installing Freqtrade"
         exit 1
@@ -118,41 +129,6 @@ function updateenv() {
     fi
 }
 
-# Install tab lib
-function install_talib() {
-    if [ -f /usr/local/lib/libta_lib.a ] || [ -f /usr/local/lib/libta_lib.so ] || [ -f /usr/lib/libta_lib.so ]; then
-        echo "ta-lib already installed, skipping"
-        return
-    fi
-
-    cd build_helpers && ./install_ta-lib.sh
-
-    if [ $? -ne 0 ]; then
-        echo "Quitting. Please fix the above error before continuing."
-        cd ..
-        exit 1
-    fi;
-
-    cd ..
-}
-
-function install_mac_newer_python_dependencies() {
-
-    if [ ! $(brew --prefix --installed hdf5 2>/dev/null) ]
-    then
-        echo_block "Installing hdf5"
-        brew install hdf5
-    fi
-    export HDF5_DIR=$(brew --prefix)
-
-    if [ ! $(brew --prefix --installed c-blosc 2>/dev/null) ]
-    then
-        echo_block "Installing c-blosc"
-        brew install c-blosc
-    fi
-    export CBLOSC_DIR=$(brew --prefix)
-}
-
 # Install bot MacOS
 function install_macos() {
     if [ ! -x "$(command -v brew)" ]
@@ -161,14 +137,10 @@ function install_macos() {
         /usr/bin/ruby -e "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/master/install)"
     fi
 
-    brew install gettext
+    brew install gettext libomp
 
     #Gets number after decimal in python version
     version=$(egrep -o 3.\[0-9\]+ <<< $PYTHON | sed 's/3.//g')
-
-    if [[ $version -ge 9 ]]; then               #Checks if python version >= 3.9
-        install_mac_newer_python_dependencies
-    fi
 }
 
 # Install bot Debian_ubuntu
@@ -219,7 +191,12 @@ function recreate_environments() {
     fi
 
     echo
-    ${PYTHON} -m venv .venv
+    if [ "$UV" = true ] ; then
+        echo "- Creating new virtual environment with uv"
+        uv venv .venv --python=${PYTHON}
+    else
+        ${PYTHON} -m venv .venv
+    fi
     if [ $? -ne 0 ]; then
         echo "Could not create virtual environment. Leaving now"
         exit 1
@@ -277,7 +254,7 @@ function install() {
         install_redhat
     else
         echo "This script does not support your OS."
-        echo "If you have Python version 3.9 - 3.11, pip, virtualenv, ta-lib you can continue."
+        echo "If you have Python version 3.12 - 3.15, pip, virtualenv installed you can continue."
         echo "Wait 10 seconds to continue the next install steps or use ctrl+c to interrupt this shell."
         sleep 10
     fi
@@ -292,7 +269,7 @@ function install() {
 
 function plot() {
     echo_block "Installing dependencies for Plotting scripts"
-    ${PYTHON} -m pip install plotly --upgrade
+    ${PIP} install plotly --upgrade
 }
 
 function help() {
@@ -304,7 +281,7 @@ function help() {
     echo "	-p,--plot       Install dependencies for Plotting scripts."
 }
 
-# Verify if 3.9+ is installed
+# Verify if 3.12+ is installed
 check_installed_python
 
 case $* in

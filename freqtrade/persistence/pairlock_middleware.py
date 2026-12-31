@@ -1,6 +1,6 @@
 import logging
-from datetime import datetime, timezone
-from typing import List, Optional, Sequence
+from collections.abc import Sequence
+from datetime import UTC, datetime
 
 from sqlalchemy import select
 
@@ -19,23 +19,28 @@ class PairLocks:
     """
 
     use_db = True
-    locks: List[PairLock] = []
+    locks: list[PairLock] = []
 
-    timeframe: str = ''
+    timeframe: str = ""
 
     @staticmethod
     def reset_locks() -> None:
-        """
-        Resets all locks. Only active for backtesting mode.
-        """
+        """Resets all locks. Only active for backtesting mode."""
         if not PairLocks.use_db:
             PairLocks.locks = []
 
     @staticmethod
-    def lock_pair(pair: str, until: datetime, reason: Optional[str] = None, *,
-                  now: Optional[datetime] = None, side: str = '*') -> PairLock:
+    def lock_pair(
+        pair: str,
+        until: datetime,
+        reason: str | None = None,
+        *,
+        now: datetime | None = None,
+        side: str = "*",
+    ) -> PairLock:
         """
         Create PairLock from now to "until".
+        Doesn't create a new lock if there is already a lock with the same Reason, side and endtime.
         Uses database by default, unless PairLocks.use_db is set to False,
         in which case a list is maintained.
         :param pair: pair to lock. use '*' to lock all pairs
@@ -44,13 +49,22 @@ class PairLocks:
         :param now: Current timestamp. Used to determine lock start time.
         :param side: Side to lock pair, can be 'long', 'short' or '*'
         """
+        lock_end_time = timeframe_to_next_date(PairLocks.timeframe, until)
+        existing_locks = PairLocks.get_pair_locks(pair, now, side=side)
+        for lock in existing_locks:
+            if (
+                lock.reason == reason
+                and lock.lock_end_time_utc == lock_end_time
+                and lock.side == side
+            ):
+                return lock
         lock = PairLock(
             pair=pair,
-            lock_time=now or datetime.now(timezone.utc),
-            lock_end_time=timeframe_to_next_date(PairLocks.timeframe, until),
+            lock_time=now or datetime.now(UTC),
+            lock_end_time=lock_end_time,
             reason=reason,
             side=side,
-            active=True
+            active=True,
         )
         if PairLocks.use_db:
             PairLock.session.add(lock)
@@ -60,40 +74,45 @@ class PairLocks:
         return lock
 
     @staticmethod
-    def get_pair_locks(pair: Optional[str], now: Optional[datetime] = None,
-                       side: str = '*') -> Sequence[PairLock]:
+    def get_pair_locks(
+        pair: str | None, now: datetime | None = None, side: str | None = None
+    ) -> Sequence[PairLock]:
         """
         Get all currently active locks for this pair
         :param pair: Pair to check for. Returns all current locks if pair is empty
         :param now: Datetime object (generated via datetime.now(timezone.utc)).
                     defaults to datetime.now(timezone.utc)
+        :param side: Side get locks for, can be 'long', 'short', '*' or None
         """
         if not now:
-            now = datetime.now(timezone.utc)
+            now = datetime.now(UTC)
 
         if PairLocks.use_db:
             return PairLock.query_pair_locks(pair, now, side).all()
         else:
-            locks = [lock for lock in PairLocks.locks if (
-                lock.lock_end_time >= now
-                and lock.active is True
-                and (pair is None or lock.pair == pair)
-                and (lock.side == '*' or lock.side == side)
-            )]
+            locks = [
+                lock
+                for lock in PairLocks.locks
+                if (
+                    lock.lock_end_time > now
+                    and lock.active is True
+                    and (pair is None or lock.pair == pair)
+                    and (side is None or lock.side == "*" or lock.side == side)
+                )
+            ]
             return locks
 
     @staticmethod
     def get_pair_longest_lock(
-            pair: str, now: Optional[datetime] = None, side: str = '*') -> Optional[PairLock]:
-        """
-        Get the lock that expires the latest for the pair given.
-        """
+        pair: str, now: datetime | None = None, side: str = "*"
+    ) -> PairLock | None:
+        """Get the lock that expires the latest for the pair given."""
         locks = PairLocks.get_pair_locks(pair, now, side=side)
         locks = sorted(locks, key=lambda lock: lock.lock_end_time, reverse=True)
         return locks[0] if locks else None
 
     @staticmethod
-    def unlock_pair(pair: str, now: Optional[datetime] = None, side: str = '*') -> None:
+    def unlock_pair(pair: str, now: datetime | None = None, side: str = "*") -> None:
         """
         Release all locks for this pair.
         :param pair: Pair to unlock
@@ -101,7 +120,7 @@ class PairLocks:
             defaults to datetime.now(timezone.utc)
         """
         if not now:
-            now = datetime.now(timezone.utc)
+            now = datetime.now(UTC)
 
         logger.info(f"Releasing all locks for {pair}.")
         locks = PairLocks.get_pair_locks(pair, now, side=side)
@@ -111,7 +130,7 @@ class PairLocks:
             PairLock.session.commit()
 
     @staticmethod
-    def unlock_reason(reason: str, now: Optional[datetime] = None) -> None:
+    def unlock_reason(reason: str, now: datetime | None = None) -> None:
         """
         Release all locks for this reason.
         :param reason: Which reason to unlock
@@ -119,15 +138,16 @@ class PairLocks:
             defaults to datetime.now(timezone.utc)
         """
         if not now:
-            now = datetime.now(timezone.utc)
+            now = datetime.now(UTC)
 
         if PairLocks.use_db:
             # used in live modes
             logger.info(f"Releasing all locks with reason '{reason}':")
-            filters = [PairLock.lock_end_time > now,
-                       PairLock.active.is_(True),
-                       PairLock.reason == reason
-                       ]
+            filters = [
+                PairLock.lock_end_time > now,
+                PairLock.active.is_(True),
+                PairLock.reason == reason,
+            ]
             locks = PairLock.session.scalars(select(PairLock).filter(*filters)).all()
             for lock in locks:
                 logger.info(f"Releasing lock for {lock.pair} with reason '{reason}'.")
@@ -135,42 +155,39 @@ class PairLocks:
             PairLock.session.commit()
         else:
             # used in backtesting mode; don't show log messages for speed
-            locksb = PairLocks.get_pair_locks(None)
+            locksb = PairLocks.get_pair_locks(None, now)
             for lock in locksb:
                 if lock.reason == reason:
                     lock.active = False
 
     @staticmethod
-    def is_global_lock(now: Optional[datetime] = None, side: str = '*') -> bool:
+    def is_global_lock(now: datetime | None = None, side: str = "*") -> bool:
         """
         :param now: Datetime object (generated via datetime.now(timezone.utc)).
             defaults to datetime.now(timezone.utc)
         """
         if not now:
-            now = datetime.now(timezone.utc)
+            now = datetime.now(UTC)
 
-        return len(PairLocks.get_pair_locks('*', now, side)) > 0
+        return len(PairLocks.get_pair_locks("*", now, side)) > 0
 
     @staticmethod
-    def is_pair_locked(pair: str, now: Optional[datetime] = None, side: str = '*') -> bool:
+    def is_pair_locked(pair: str, now: datetime | None = None, side: str = "*") -> bool:
         """
         :param pair: Pair to check for
         :param now: Datetime object (generated via datetime.now(timezone.utc)).
             defaults to datetime.now(timezone.utc)
         """
         if not now:
-            now = datetime.now(timezone.utc)
+            now = datetime.now(UTC)
 
-        return (
-            len(PairLocks.get_pair_locks(pair, now, side)) > 0
-            or PairLocks.is_global_lock(now, side)
+        return len(PairLocks.get_pair_locks(pair, now, side)) > 0 or PairLocks.is_global_lock(
+            now, side
         )
 
     @staticmethod
     def get_all_locks() -> Sequence[PairLock]:
-        """
-        Return all locks, also locks with expired end date
-        """
+        """Return all locks, also locks with expired end date"""
         if PairLocks.use_db:
             return PairLock.get_all_locks().all()
         else:

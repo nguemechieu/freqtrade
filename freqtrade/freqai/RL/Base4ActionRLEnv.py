@@ -17,9 +17,8 @@ class Actions(Enum):
 
 
 class Base4ActionRLEnv(BaseEnvironment):
-    """
-    Base class for a 4 action environment
-    """
+    """Base class for a 4 action environment"""
+
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
         self.actions = Actions
@@ -52,7 +51,6 @@ class Base4ActionRLEnv(BaseEnvironment):
 
         trade_type = None
         if self.is_tradesignal(action):
-
             if action == Actions.Neutral.value:
                 self._position = Positions.Neutral
                 trade_type = "neutral"
@@ -75,24 +73,31 @@ class Base4ActionRLEnv(BaseEnvironment):
 
             if trade_type is not None:
                 self.trade_history.append(
-                    {'price': self.current_price(), 'index': self._current_tick,
-                     'type': trade_type, 'profit': self.get_unrealized_profit()})
+                    {
+                        "price": self.current_price(),
+                        "index": self._current_tick,
+                        "type": trade_type,
+                        "profit": self.get_unrealized_profit(),
+                    }
+                )
 
-        if (self._total_profit < self.max_drawdown or
-                self._total_unrealized_profit < self.max_drawdown):
+        if (
+            self._total_profit < self.max_drawdown
+            or self._total_unrealized_profit < self.max_drawdown
+        ):
             self._done = True
 
         self._position_history.append(self._position)
 
-        info = dict(
-            tick=self._current_tick,
-            action=action,
-            total_reward=self.total_reward,
-            total_profit=self._total_profit,
-            position=self._position.value,
-            trade_duration=self.get_trade_duration(),
-            current_profit_pct=self.get_unrealized_profit()
-        )
+        info = {
+            "tick": self._current_tick,
+            "action": action,
+            "total_reward": self.total_reward,
+            "total_profit": self._total_profit,
+            "position": self._position.value,
+            "trade_duration": self.get_trade_duration(),
+            "current_profit_pct": self.get_unrealized_profit(),
+        }
 
         observation = self._get_observation()
 
@@ -106,30 +111,30 @@ class Base4ActionRLEnv(BaseEnvironment):
     def is_tradesignal(self, action: int) -> bool:
         """
         Determine if the signal is a trade signal
-        e.g.: agent wants a Actions.Long_exit while it is in a Positions.short
+        e.g.: agent wants an Actions.Long_exit while it is in a Positions.short
         """
-        return not ((action == Actions.Neutral.value and self._position == Positions.Neutral) or
-                    (action == Actions.Neutral.value and self._position == Positions.Short) or
-                    (action == Actions.Neutral.value and self._position == Positions.Long) or
-                    (action == Actions.Short_enter.value and self._position == Positions.Short) or
-                    (action == Actions.Short_enter.value and self._position == Positions.Long) or
-                    (action == Actions.Exit.value and self._position == Positions.Neutral) or
-                    (action == Actions.Long_enter.value and self._position == Positions.Long) or
-                    (action == Actions.Long_enter.value and self._position == Positions.Short))
+        return not (
+            (action == Actions.Neutral.value and self._position == Positions.Neutral)
+            or (action == Actions.Neutral.value and self._position == Positions.Short)
+            or (action == Actions.Neutral.value and self._position == Positions.Long)
+            or (action == Actions.Short_enter.value and self._position == Positions.Short)
+            or (action == Actions.Short_enter.value and self._position == Positions.Long)
+            or (action == Actions.Exit.value and self._position == Positions.Neutral)
+            or (action == Actions.Long_enter.value and self._position == Positions.Long)
+            or (action == Actions.Long_enter.value and self._position == Positions.Short)
+        )
 
     def _is_valid(self, action: int) -> bool:
         """
         Determine if the signal is valid.
-        e.g.: agent wants a Actions.Long_exit while it is in a Positions.short
+        e.g.: agent wants an Actions.Long_exit while it is in a Positions.short
         """
-        # Agent should only try to exit if it is in position
         if action == Actions.Exit.value:
-            if self._position not in (Positions.Short, Positions.Long):
-                return False
+            # Agent should only try to exit if it is in position
+            return self._position in (Positions.Short, Positions.Long)
 
-        # Agent should only try to enter if it is not in position
         if action in (Actions.Short_enter.value, Actions.Long_enter.value):
-            if self._position != Positions.Neutral:
-                return False
+            # Agent should only try to enter if it is not in position
+            return self._position == Positions.Neutral
 
         return True

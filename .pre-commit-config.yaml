@@ -1,41 +1,44 @@
 # See https://pre-commit.com for more information
 # See https://pre-commit.com/hooks.html for more hooks
 repos:
-  - repo: https://github.com/pycqa/flake8
-    rev: "6.0.0"
+
+  - repo: local
+    # Keep json schema in sync with the config schema
+    # This will write the files - and fail pre-commit if a file has been changed.
     hooks:
-      - id: flake8
-        # stages: [push]
+      - id: Extract config json schema
+        name: extract-config-json-schema
+        entry: "python build_helpers/extract_config_json_schema.py"
+        language: python
+        pass_filenames: false
+        additional_dependencies: ["pydantic"]
+
 
   - repo: https://github.com/pre-commit/mirrors-mypy
-    rev: "v1.5.1"
+    rev: "v2.5.0"
     hooks:
       - id: mypy
+        language: python
         exclude: build_helpers
         additional_dependencies:
-          - types-cachetools==5.3.0.6
+          - types-cachetools==7.0.0.20260713
           - types-filelock==3.2.7
-          - types-requests==2.31.0.10
-          - types-tabulate==0.9.0.3
-          - types-python-dateutil==2.8.19.14
-          - SQLAlchemy==2.0.22
-        # stages: [push]
-
-  - repo: https://github.com/pycqa/isort
-    rev: "5.12.0"
-    hooks:
-      - id: isort
-        name: isort (python)
+          - types-requests==2.33.0.20261030
+          - types-tabulate==0.10.0.20261217
+          - types-python-dateutil==2.9.0.20261218
+          - scipy-stubs==1.18.1.1
+          - SQLAlchemy==2.1.10
         # stages: [push]
 
   - repo: https://github.com/charliermarsh/ruff-pre-commit
     # Ruff version.
-    rev: 'v0.0.270'
+    rev: 'v0.17.8'
     hooks:
       - id: ruff
+      - id: ruff-format
 
   - repo: https://github.com/pre-commit/pre-commit-hooks
-    rev: v4.4.0
+    rev: v6.0.0
     hooks:
       - id: end-of-file-fixer
         exclude: |
@@ -53,3 +56,21 @@ repos:
           (?x)^(
                 .*\.md
             )$
+
+  - repo: https://github.com/stefmolin/exif-stripper
+    rev: 1.3.1
+    hooks:
+      - id: strip-exif
+
+  - repo: https://github.com/codespell-project/codespell
+    rev: v2.4.3
+    hooks:
+    - id: codespell
+      additional_dependencies:
+        - tomli
+
+  # Ensure github actions remain safe
+  - repo: https://github.com/woodruffw/zizmor-pre-commit
+    rev: v1.33.1
+    hooks:
+    - id: zizmor

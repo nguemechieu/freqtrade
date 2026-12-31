@@ -26,14 +26,12 @@ class PyTorchDataConvertor(ABC):
 
 
 class DefaultPyTorchDataConvertor(PyTorchDataConvertor):
-    """
-    A default conversion that keeps features dataframe shapes.
-    """
+    """A default conversion that keeps features dataframe shapes."""
 
     def __init__(
-            self,
-            target_tensor_type: torch.dtype = torch.float32,
-            squeeze_target_tensor: bool = False,
+        self,
+        target_tensor_type: torch.dtype = torch.float32,
+        squeeze_target_tensor: bool = False,
     ):
         """
         :param target_tensor_type: type of target tensor, for classification use

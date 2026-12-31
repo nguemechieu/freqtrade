@@ -2,17 +2,20 @@ import asyncio
 import logging
 import time
 from collections import deque
+from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from typing import Any, AsyncIterator, Deque, Dict, List, Optional, Type, Union
+from typing import Any
 from uuid import uuid4
 
 from fastapi import WebSocketDisconnect
 from websockets.exceptions import ConnectionClosed
 
 from freqtrade.rpc.api_server.ws.proxy import WebSocketProxy
-from freqtrade.rpc.api_server.ws.serializer import (HybridJSONWebSocketSerializer,
-                                                    WebSocketSerializer)
-from freqtrade.rpc.api_server.ws.types import WebSocketType
+from freqtrade.rpc.api_server.ws.serializer import (
+    HybridJSONWebSocketSerializer,
+    WebSocketSerializer,
+)
+from freqtrade.rpc.api_server.ws.ws_types import WebSocketType
 from freqtrade.rpc.api_server.ws_schemas import WSMessageSchemaType
 
 
@@ -20,15 +23,14 @@ logger = logging.getLogger(__name__)
 
 
 class WebSocketChannel:
-    """
-    Object to help facilitate managing a websocket connection
-    """
+    """Object to help facilitate managing a websocket connection"""
+
     def __init__(
         self,
         websocket: WebSocketType,
-        channel_id: Optional[str] = None,
-        serializer_cls: Type[WebSocketSerializer] = HybridJSONWebSocketSerializer,
-        send_throttle: float = 0.01
+        channel_id: str | None = None,
+        serializer_cls: type[WebSocketSerializer] = HybridJSONWebSocketSerializer,
+        send_throttle: float = 0.01,
     ):
         self.channel_id = channel_id if channel_id else uuid4().hex[:8]
         self._websocket = WebSocketProxy(websocket)
@@ -36,16 +38,16 @@ class WebSocketChannel:
         # Internal event to signify a closed websocket
         self._closed = asyncio.Event()
         # The async tasks created for the channel
-        self._channel_tasks: List[asyncio.Task] = []
+        self._channel_tasks: list[asyncio.Task] = []
 
         # Deque for average send times
-        self._send_times: Deque[float] = deque([], maxlen=10)
+        self._send_times: deque[float] = deque(maxlen=10)
         # High limit defaults to 3 to start
         self._send_high_limit = 3
         self._send_throttle = send_throttle
 
         # The subscribed message types
-        self._subscriptions: List[str] = []
+        self._subscriptions: list[str] = []
 
         # Wrap the WebSocket in the Serializing class
         self._wrapped_ws = serializer_cls(self._websocket)
@@ -66,9 +68,7 @@ class WebSocketChannel:
         return sum(self._send_times) / len(self._send_times)
 
     def _calc_send_limit(self):
-        """
-        Calculate the send high limit for this channel
-        """
+        """Calculate the send high limit for this channel"""
 
         # Only update if we have enough data
         if len(self._send_times) == self._send_times.maxlen:
@@ -76,18 +76,14 @@ class WebSocketChannel:
             # maximum of 3 seconds per message
             self._send_high_limit = min(max(self.avg_send_time * 2, 1), 3)
 
-    async def send(
-        self,
-        message: Union[WSMessageSchemaType, Dict[str, Any]],
-        timeout: bool = False
-    ):
+    async def send(self, message: WSMessageSchemaType | dict[str, Any], use_timeout: bool = False):
         """
         Send a message on the wrapped websocket. If the sending
         takes too long, it will raise a TimeoutError and
         disconnect the connection.
 
         :param message: The message to send
-        :param timeout: Enforce send high limit, defaults to False
+        :param use_timeout: Enforce send high limit, defaults to False
         """
         try:
             _ = time.time()
@@ -96,13 +92,13 @@ class WebSocketChannel:
             # message_endpoint to close the connection
             await asyncio.wait_for(
                 self._wrapped_ws.send(message),
-                timeout=self._send_high_limit if timeout else None
+                timeout=self._send_high_limit if use_timeout else None,
             )
             total_time = time.time() - _
             self._send_times.append(total_time)
 
             self._calc_send_limit()
-        except asyncio.TimeoutError:
+        except TimeoutError:
             logger.info(f"Connection for {self} timed out, disconnecting")
             raise
 
@@ -112,15 +108,11 @@ class WebSocketChannel:
         await asyncio.sleep(self._send_throttle)
 
     async def recv(self):
-        """
-        Receive a message on the wrapped websocket
-        """
+        """Receive a message on the wrapped websocket"""
         return await self._wrapped_ws.recv()
 
     async def ping(self):
-        """
-        Ping the websocket
-        """
+        """Ping the websocket"""
         return await self._websocket.ping()
 
     async def accept(self):
@@ -135,9 +127,7 @@ class WebSocketChannel:
             await self.close()
 
     async def close(self):
-        """
-        Close the WebSocketChannel
-        """
+        """Close the WebSocketChannel"""
 
         self._closed.set()
 
@@ -147,12 +137,10 @@ class WebSocketChannel:
             pass
 
     def is_closed(self) -> bool:
-        """
-        Closed flag
-        """
+        """Closed flag"""
         return self._closed.is_set()
 
-    def set_subscriptions(self, subscriptions: List[str] = []) -> None:
+    def set_subscriptions(self, subscriptions: list[str]) -> None:
         """
         Set which subscriptions this channel is subscribed to
 
@@ -191,9 +179,7 @@ class WebSocketChannel:
                 await self.cancel_channel_tasks()
 
     async def cancel_channel_tasks(self):
-        """
-        Cancel and wait on all channel tasks
-        """
+        """Cancel and wait on all channel tasks"""
         for task in self._channel_tasks:
             task.cancel()
 
@@ -201,11 +187,11 @@ class WebSocketChannel:
             try:
                 await task
             except (
+                TimeoutError,
                 asyncio.CancelledError,
-                asyncio.TimeoutError,
                 WebSocketDisconnect,
                 ConnectionClosed,
-                RuntimeError
+                RuntimeError,
             ):
                 pass
             except Exception as e:
@@ -214,9 +200,7 @@ class WebSocketChannel:
         self._channel_tasks = []
 
     async def __aiter__(self):
-        """
-        Generator for received messages
-        """
+        """Generator for received messages"""
         # We can not catch any errors here as websocket.recv is
         # the first to catch any disconnects and bubble it up
         # so the connection is garbage collected right away
@@ -225,13 +209,8 @@ class WebSocketChannel:
 
 
 @asynccontextmanager
-async def create_channel(
-    websocket: WebSocketType,
-    **kwargs
-) -> AsyncIterator[WebSocketChannel]:
-    """
-    Context manager for safely opening and closing a WebSocketChannel
-    """
+async def create_channel(websocket: WebSocketType, **kwargs) -> AsyncIterator[WebSocketChannel]:
+    """Context manager for safely opening and closing a WebSocketChannel"""
     channel = WebSocketChannel(websocket, **kwargs)
     try:
         await channel.accept()

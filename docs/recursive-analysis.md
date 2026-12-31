@@ -24,58 +24,13 @@ Command settings:
 
 In addition to the recursive formula check, this command also carries out a simple lookahead bias check on the indicator values only. For a full lookahead check, use [Lookahead-analysis](lookahead-analysis.md).
 
+!!! Tip "Running recursive-analysis via freqUI"
+    `recursive-analysis` can also be run through freqUI when running freqtrade in [webserver mode](utils.md#webserver-mode).
+    As the analysis can run for a while, it is executed as a background task.
+
 ## Recursive-analysis command reference
 
-```
-usage: freqtrade recursive-analysis [-h] [-v] [--logfile FILE] [-V] [-c PATH]
-                                    [-d PATH] [--userdir PATH] [-s NAME]
-                                    [--strategy-path PATH]
-                                    [--recursive-strategy-search]
-                                    [--freqaimodel NAME]
-                                    [--freqaimodel-path PATH] [-i TIMEFRAME]
-                                    [--timerange TIMERANGE]
-                                    [--data-format-ohlcv {json,jsongz,hdf5,feather,parquet}]
-                                    [-p PAIR]
-                                    [--freqai-backtest-live-models]
-                                    [--startup-candle STARTUP_CANDLES [STARTUP_CANDLES ...]]
-
-optional arguments:
-  -h, --help            show this help message and exit
-  -i TIMEFRAME, --timeframe TIMEFRAME
-                        Specify timeframe (`1m`, `5m`, `30m`, `1h`, `1d`).
-  --data-format-ohlcv {json,jsongz,hdf5,feather,parquet}
-                        Storage format for downloaded candle (OHLCV) data.
-                        (default: `feather`).
-  -p PAIR, --pairs PAIR
-                        Limit command to this pair.
-  --startup-candle STARTUP_CANDLE [STARTUP_CANDLE ...]
-                        Provide a space-separated list of startup_candle_count to
-                        be checked. Default : `199 399 499 999 1999`.
-
-Common arguments:
-  -v, --verbose         Verbose mode (-vv for more, -vvv to get all messages).
-  --logfile FILE        Log to the file specified. Special values are:
-                        'syslog', 'journald'. See the documentation for more
-                        details.
-  -V, --version         show program's version number and exit
-  -c PATH, --config PATH
-                        Specify configuration file (default:
-                        `userdir/config.json` or `config.json` whichever
-                        exists). Multiple --config options may be used. Can be
-                        set to `-` to read config from stdin.
-  -d PATH, --datadir PATH
-                        Path to directory with historical backtesting data.
-  --userdir PATH, --user-data-dir PATH
-                        Path to userdata directory.
-
-Strategy arguments:
-  -s NAME, --strategy NAME
-                        Specify strategy class name which will be used by the
-                        bot.
-  --strategy-path PATH  Specify additional strategy lookup path.
-  --timerange TIMERANGE
-                        Specify what timerange of data to use.
-```
+--8<-- "commands/recursive-analysis.md"
 
 ### Why are odd-numbered default startup candles used?
 
@@ -117,3 +72,14 @@ As such, aiming for absolute zero variance (shown by `-` value) might not be the
 - `recursive-analysis` will only calculate and compare the indicator values at the last row. The output table reports the percentage differences between the different startup candle count calculations and the original benchmark calculation. Whether it has any actual impact on your entries and exits is not included.
 - The ideal scenario is that indicators will have no variance (or at least very close to 0%) despite the startup candle being varied. In reality, indicators such as EMA are using a recursive formula to calculate indicator values, so the goal is not necessarily to have zero percentage variance, but to have the variance low enough (and therefore `startup_candle_count` high enough) that the recursion inherent in the indicator will not have any real impact on trading decisions.
 - `recursive-analysis` will only run calculations on `populate_indicators` and `@informative` decorator(s). If you put any indicator calculation on `populate_entry_trend` or `populate_exit_trend`, it won't be calculated.
+
+## Running recursive-analysis via the REST API
+
+`recursive-analysis` can also be triggered through the REST API when running freqtrade in [webserver mode](utils.md#webserver-mode).
+As the analysis can run for a while, it is executed as a background task.
+
+1. `POST /api/v1/recursive_analysis` with a JSON body containing at least `strategy` and `timerange` (optional: `timeframe`, `startup_candle`). Pairs are taken from the webserver configuration. This returns a `job_id`.
+2. Poll `GET /api/v1/background/{job_id}` to follow the progress.
+3. Once finished, fetch the result via `GET /api/v1/recursive_analysis/{job_id}`.
+
+Only one analysis (lookahead or recursive) can run at a time.
