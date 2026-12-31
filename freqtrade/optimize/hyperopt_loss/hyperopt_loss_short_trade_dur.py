@@ -28,9 +28,7 @@ MAX_ACCEPTED_TRADE_DURATION = 300
 
 
 class ShortTradeDurHyperOptLoss(IHyperOptLoss):
-    """
-    Defines the default loss function for hyperopt
-    """
+    """Defines the default loss function for hyperopt"""
 
     @staticmethod
     def hyperopt_loss_function(results: DataFrame, trade_count: int, *args, **kwargs) -> float:
@@ -53,4 +51,5 @@ class ShortTradeDurHyperOptLoss(IHyperOptLoss):
 
 
 # Create an alias for This to allow the legacy Method to work as well.
-DefaultHyperOptLoss = ShortTradeDurHyperOptLoss
+class DefaultHyperOptLoss(ShortTradeDurHyperOptLoss):
+    pass

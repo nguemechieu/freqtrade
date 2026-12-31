@@ -18,9 +18,7 @@ class Actions(Enum):
 
 
 class Base5ActionRLEnv(BaseEnvironment):
-    """
-    Base class for a 5 action environment
-    """
+    """Base class for a 5 action environment"""
 
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
@@ -97,15 +95,15 @@ class Base5ActionRLEnv(BaseEnvironment):
 
         self._position_history.append(self._position)
 
-        info = dict(
-            tick=self._current_tick,
-            action=action,
-            total_reward=self.total_reward,
-            total_profit=self._total_profit,
-            position=self._position.value,
-            trade_duration=self.get_trade_duration(),
-            current_profit_pct=self.get_unrealized_profit(),
-        )
+        info = {
+            "tick": self._current_tick,
+            "action": action,
+            "total_reward": self.total_reward,
+            "total_profit": self._total_profit,
+            "position": self._position.value,
+            "trade_duration": self.get_trade_duration(),
+            "current_profit_pct": self.get_unrealized_profit(),
+        }
 
         observation = self._get_observation()
         # user can play with time if they want
@@ -118,7 +116,7 @@ class Base5ActionRLEnv(BaseEnvironment):
     def is_tradesignal(self, action: int) -> bool:
         """
         Determine if the signal is a trade signal
-        e.g.: agent wants a Actions.Long_exit while it is in a Positions.short
+        e.g.: agent wants an Actions.Long_exit while it is in a Positions.short
         """
         return not (
             (action == Actions.Neutral.value and self._position == Positions.Neutral)
@@ -138,16 +136,14 @@ class Base5ActionRLEnv(BaseEnvironment):
         # trade signal
         """
         Determine if the signal is valid.
-        e.g.: agent wants a Actions.Long_exit while it is in a Positions.short
+        e.g.: agent wants an Actions.Long_exit while it is in a Positions.short
         """
-        # Agent should only try to exit if it is in position
         if action in (Actions.Short_exit.value, Actions.Long_exit.value):
-            if self._position not in (Positions.Short, Positions.Long):
-                return False
+            # Agent should only try to exit if it is in position
+            return self._position in (Positions.Short, Positions.Long)
 
-        # Agent should only try to enter if it is not in position
         if action in (Actions.Short_enter.value, Actions.Long_enter.value):
-            if self._position != Positions.Neutral:
-                return False
+            # Agent should only try to enter if it is not in position
+            return self._position == Positions.Neutral
 
         return True

@@ -1,10 +1,7 @@
-"""
-This module load custom pairlists
-"""
+"""This module load custom pairlists"""
 
 import logging
 from pathlib import Path
-from typing import Dict
 
 from freqtrade.constants import Config
 from freqtrade.plugins.protections import IProtection
@@ -15,9 +12,7 @@ logger = logging.getLogger(__name__)
 
 
 class ProtectionResolver(IResolver):
-    """
-    This class contains all the logic to load custom PairList class
-    """
+    """This class contains all the logic to load custom Protection class"""
 
     object_type = IProtection
     object_type_str = "Protection"
@@ -26,7 +21,7 @@ class ProtectionResolver(IResolver):
 
     @staticmethod
     def load_protection(
-        protection_name: str, config: Config, protection_config: Dict
+        protection_name: str, config: Config, protection_config: dict
     ) -> IProtection:
         """
         Load the protection with protection_name
