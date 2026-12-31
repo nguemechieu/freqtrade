@@ -22,14 +22,23 @@ This will spin up a local server (usually on port 8000) so you can see if everyt
 ## Developer setup
 
 To configure a development environment, you can either use the provided [DevContainer](#devcontainer-setup), or use the `setup.sh` script and answer "y" when asked "Do you want to install dependencies for dev [y/N]? ".
-Alternatively (e.g. if your system is not supported by the setup.sh script), follow the manual installation process and run `pip3 install -e .[all]`.
+Alternatively (e.g. if your system is not supported by the setup.sh script), follow the manual installation process and run `pip3 install -r requirements-dev.txt` - followed by `pip3 install -e .[all]`.
 
 This will install all required tools for development, including `pytest`, `ruff`, `mypy`, and `coveralls`.
 
-Then install the git hook scripts by running `pre-commit install`, so your changes will be verified locally before committing.
-This avoids a lot of waiting for CI already, as some basic formatting checks are done locally on your machine.
+Run the following command to install the git hook scripts:
 
-Before opening a pull request, please familiarize yourself with our [Contributing Guidelines](https://github.com/freqtrade/freqtrade/blob/develop/CONTRIBUTING.md).
+``` bash
+pre-commit install
+```
+
+These pre-commit scripts check your changes automatically before each commit.  
+If any formatting issues are found, the commit will fail and will prompt for fixes.
+This reduces unnecessary CI failures, reduces maintenance burden, and improves code quality.
+
+You can run the checks manually when necessary with `pre-commit run -a`.  
+
+Before opening a pull request, please also familiarize yourself with our [Contributing Guidelines](https://github.com/freqtrade/freqtrade/blob/develop/CONTRIBUTING.md).
 
 ### Devcontainer setup
 
@@ -116,7 +125,7 @@ A similar setup can also be taken for Pycharm - using `freqtrade` as module name
     ![Pycharm debug configuration](assets/pycharm_debug.png)
 
 !!! Note "Startup directory"
-    This assumes that you have the repository checked out, and the editor is started at the repository root level (so setup.py is at the top level of your repository).
+    This assumes that you have the repository checked out, and the editor is started at the repository root level (so pyproject.toml is at the top level of your repository).
 
 ## ErrorHandling
 
@@ -162,7 +171,7 @@ Hopefully you also want to contribute this back upstream.
 
 Whatever your motivations are - This should get you off the ground in trying to develop a new Pairlist Handler.
 
-First of all, have a look at the [VolumePairList](https://github.com/freqtrade/freqtrade/blob/develop/freqtrade/pairlist/VolumePairList.py) Handler, and best copy this file with a name of your new Pairlist Handler.
+First of all, have a look at the [VolumePairList](https://github.com/freqtrade/freqtrade/blob/develop/freqtrade/plugins/pairlist/VolumePairList.py) Handler, and best copy this file with a name of your new Pairlist Handler.
 
 This is a simple Handler, which however serves as a good example on how to start developing.
 
@@ -205,7 +214,7 @@ This is called with each iteration of the bot (only if the Pairlist Handler is a
 
 It must return the resulting pairlist (which may then be passed into the chain of Pairlist Handlers).
 
-Validations are optional, the parent class exposes a `_verify_blacklist(pairlist)` and `_whitelist_for_active_markets(pairlist)` to do default filtering. Use this if you limit your result to a certain number of pairs - so the end-result is not shorter than expected.
+Validations are optional, the parent class exposes a `verify_blacklist(pairlist)` and `_whitelist_for_active_markets(pairlist)` to do default filtering. Use this if you limit your result to a certain number of pairs - so the end-result is not shorter than expected.
 
 #### filter_pairlist
 
@@ -219,14 +228,14 @@ The default implementation in the base class simply calls the `_validate_pair()`
 
 If overridden, it must return the resulting pairlist (which may then be passed into the next Pairlist Handler in the chain).
 
-Validations are optional, the parent class exposes a `_verify_blacklist(pairlist)` and `_whitelist_for_active_markets(pairlist)` to do default filters. Use this if you limit your result to a certain number of pairs - so the end result is not shorter than expected.
+Validations are optional, the parent class exposes a `verify_blacklist(pairlist)` and `_whitelist_for_active_markets(pairlist)` to do default filters. Use this if you limit your result to a certain number of pairs - so the end result is not shorter than expected.
 
 In `VolumePairList`, this implements different methods of sorting, does early validation so only the expected number of pairs is returned.
 
 ##### sample
 
 ``` python
-    def filter_pairlist(self, pairlist: List[str], tickers: Dict) -> List[str]:
+    def filter_pairlist(self, pairlist: list[str], tickers: dict) -> List[str]:
         # Generate dynamic whitelist
         pairs = self._calculate_pairlist(pairlist, tickers)
         return pairs
@@ -241,7 +250,6 @@ No protection should use datetime directly, but use the provided `date_now` vari
 
 !!! Tip "Writing a new Protection"
     Best copy one of the existing Protections to have a good example.
-    Don't forget to register your protection in `constants.py` under the variable `AVAILABLE_PROTECTIONS` - otherwise it will not be selectable.
 
 #### Implementation of a new protection
 
@@ -305,6 +313,13 @@ The `IProtection` parent class provides a helper method for this in `calculate_l
 
 Most exchanges supported by CCXT should work out of the box.
 
+If you need to implement a specific exchange class, these are found in the `freqtrade/exchange` source folder. You'll also need to add the import to `freqtrade/exchange/__init__.py` to make the loading logic aware of the new exchange.  
+We recommend looking at existing exchange implementations to get an idea of what might be required.
+
+!!! Warning
+    Implementing and testing an exchange can be a lot of trial and error, so please bear this in mind.
+    You should also have some development experience, as this is not a beginner task.
+
 To quickly test the public endpoints of an exchange, add a configuration for your exchange to `tests/exchange_online/conftest.py` and run these tests with `pytest --longrun tests/exchange_online/test_ccxt_compat.py`.
 Completing these tests successfully a good basis point (it's a requirement, actually), however these won't guarantee correct exchange functioning, as this only tests public endpoints, but no private endpoint (like generate order or similar).
 
@@ -367,6 +382,11 @@ The output will show the last entry from the Exchange as well as the current UTC
 If the day shows the same day, then the last candle can be assumed as incomplete and should be dropped (leave the setting `"ohlcv_partial_candle"` from the exchange-class untouched / True). Otherwise, set `"ohlcv_partial_candle"` to `False` to not drop Candles (shown in the example above).
 Another way is to run this command multiple times in a row and observe if the volume is changing (while the date remains the same).
 
+Some exchanges omit candles for intervals without trades instead of returning zero-volume candles.
+For such exchanges, the response of an inactive pair contains no candle for the currently forming interval - freqtrade detects this and re-queries these pairs at candle cadence.
+As long as the exchange did not issue a newer candle, a candle that just closed may still be published late or updated. It is therefore only treated as final once `ohlcv_late_candle_grace_secs` seconds (defaults to 15, capped at half the timeframe) passed since it closed - until then it is withheld from REST polling, so strategies never see an incomplete candle.
+Raise this value for exchanges that are known to publish or update candles later than this - which would however be very rare and strange.
+
 ### Update binance cached leverage tiers
 
 Updating leveraged tiers should be done regularly - and requires an authenticated account with futures enabled.
@@ -395,12 +415,26 @@ This file should then be contributed upstream, so others can benefit from this, 
 
 ## Updating example notebooks
 
-To keep the jupyter notebooks aligned with the documentation, the following should be ran after updating a example notebook.
+To keep the jupyter notebooks aligned with the documentation, the following should be run after updating an example notebook.
 
 ``` bash
 jupyter nbconvert --ClearOutputPreprocessor.enabled=True --inplace freqtrade/templates/strategy_analysis_example.ipynb
 jupyter nbconvert --ClearOutputPreprocessor.enabled=True --to markdown freqtrade/templates/strategy_analysis_example.ipynb --stdout > docs/strategy_analysis_example.md
 ```
+
+## Backtest documentation results
+
+The backtest output in the [backtesting documentation](backtesting.md#understand-the-backtesting-result) is included from partial files (`docs/includes/backtesting-report*.md`), which should not be edited manually.
+
+To regenerate them, please run the following command from the root of the repository:
+
+``` bash
+python build_helpers/create_backtest_partials.py
+```
+
+This downloads the necessary data and backtests the sample strategy in a temporary user directory, so it requires access to the exchange.
+
+Please review the resulting changes before committing them. Changed numbers should be explainable by a change to freqtrade (or to exchange data, like fees or leverage tiers) - otherwise they may point to a regression.
 
 ## Continuous integration
 
@@ -412,50 +446,35 @@ This documents some decisions taken for the CI Pipeline.
 * Docker images contain a file, `/freqtrade/freqtrade_commit` containing the commit this image is based of.
 * Full docker image rebuilds are run once a week via schedule.
 * Deployments run on ubuntu.
-* ta-lib binaries are contained in the build_helpers directory to avoid fails related to external unavailability.
 * All tests must pass for a PR to be merged to `stable` or `develop`.
 
 ## Creating a release
 
 This part of the documentation is aimed at maintainers, and shows how to create a release.
 
-### Create release branch
+!!! Note "Automated via Github Actions"
+    Creating the release PR and the github release is automated via Github Actions.
+    The manual steps below are kept for reference, should the automation fail.
+
+### Create release PR
+
+Run the "Create release PR" workflow (`.github/workflows/release-pr.yml`) from the Github Actions tab on the `develop` branch.
+This workflow will:
+
+* Create the `new_release` branch from the current state of `develop`.
+* Merge `stable` into this branch.
+* Remove the `-dev` suffix from the version in `freqtrade/__init__.py` and `ft_client/freqtrade_client/__init__.py`, and commit this change.
+* Push the branch and create a PR against the **stable branch**, using the release template (`docs/includes/release_template.md`) including the full changelog as description.
+* Create a second PR against `develop`, bumping the version to the next month (`2026.11` -> `2026.12-dev`, `2026.12` -> `2027.1-dev`).
+
+Once the PR is created:
+
+* Fill in the "Highlighted changes" section of the PR description - this description will become the release text.
+* Merge the version bump PR into `develop`.
 
 !!! Note
-    Make sure that the `stable` branch is up-to-date!
-
-First, pick a commit that's about one week old (to not include latest additions to releases).
-
-``` bash
-# create new branch
-git checkout -b new_release <commitid>
-```
-
-Determine if crucial bugfixes have been made between this commit and the current state, and eventually cherry-pick these.
-
-* Merge the release branch (stable) into this branch.
-* Edit `freqtrade/__init__.py` and add the version matching the current date (for example `2019.7` for July 2019). Minor versions can be `2019.7.1` should we need to do a second release that month. Version numbers must follow allowed versions from PEP0440 to avoid failures pushing to pypi.
-* Commit this part.
-* Push that branch to the remote and create a PR against the **stable branch**.
-* Update develop version to next version following the pattern `2019.8-dev`.
-
-### Create changelog from git commits
-
-``` bash
-# Needs to be done before merging / pulling that branch.
-git log --oneline --no-decorate --no-merges stable..new_release
-```
-
-To keep the release-log short, best wrap the full git changelog into a collapsible details section.
-
-```markdown
-<details>
-<summary>Expand full changelog</summary>
-
-... Full git changelog
-
-</details>
-```
+    The workflow runs in the protected `release` environment, so only approved maintainers can run it.
+    It'll abort if a `new_release` branch already exists.
 
 ### FreqUI release
 
@@ -464,38 +483,92 @@ Make sure that freqUI CI on the release is finished and passed before merging th
 
 ### Create github release / tag
 
-Once the PR against stable is merged (best right after merging):
+Once the release PR is merged into `stable`, the "Create release" workflow (`.github/workflows/release.yml`) will create the github release / tag automatically.
+The version from `freqtrade/__init__.py` is used as tag and title, and the PR description is used as release text.
+Publishing the release triggers the pypi and docker deployments.
+Afterwards, the `new_release` branch is deleted.
 
-* Use the button "Draft a new release" in the Github UI (subsection releases).
-* Use the version-number specified as tag.
-* Use "stable" as reference (this step comes after the above PR is merged).
-* Use the above changelog as release comment (as codeblock).
-* Use the below snippet for the new release
+??? example "Manual release"
+    **Create release branch**
 
-??? Tip "Release template"
-    ````
-    --8<-- "includes/release_template.md"
-    ````
+    !!! Note
+        Make sure that the `stable` branch is up-to-date!
+
+    First, pick a commit that's about one week old (to not include latest additions to releases).
+
+    ``` bash
+    # create new branch
+    git checkout -b new_release <commitid>
+    ```
+
+    Determine if crucial bugfixes have been made between this commit and the current state, and eventually cherry-pick these.
+
+    * Merge the release branch (stable) into this branch.
+    * Edit `freqtrade/__init__.py` and add the version matching the current date (for example `2025.7` for July 2025). Minor versions can be `2025.7.1` should we need to do a second release that month. Version numbers must follow allowed versions from PEP0440 to avoid failures pushing to pypi.
+    * Commit this part.
+    * Push that branch to the remote and create a PR against the **stable branch**.
+    * Update develop version to next version following the pattern `2025.8-dev`.
+
+    **Create changelog from git commits**
+
+    ``` bash
+    # Needs to be done before merging / pulling that branch.
+    git log --oneline --no-decorate --no-merges stable..new_release
+    ```
+
+    To keep the release-log short, best wrap the full git changelog into a collapsible details section.
+
+    ```markdown
+    <details>
+    <summary>Expand full changelog</summary>
+
+    ... Full git changelog
+
+    </details>
+    ```
+
+    **FreqUI release**
+
+    If FreqUI has been updated substantially, make sure to create a release before merging the release branch.
+    Make sure that freqUI CI on the release is finished and passed before merging the release.
+
+    **Create github release / tag**
+
+    Once the PR against stable is merged (best right after merging):
+
+    * Use the button "Draft a new release" in the Github UI (subsection releases).
+    * Use the version-number specified as tag.
+    * Use "stable" as reference (this step comes after the above PR is merged).
+    * Use the above changelog as release comment (as codeblock).
+    * Use the below snippet for the new release
+
+    ??? Tip "Release template"
+        ````
+        --8<-- "includes/release_template.md"
+        ````
 
 ## Releases
 
 ### pypi
 
-!!! Note
-    This process is now automated as part of Github Actions.
+!!! Warning "Manual Releases"
+    This process is automated as part of Github Actions.  
+    Manual pypi pushes should not be necessary.
 
-To create a pypi release, please run the following commands:
+??? example "Manual release"
+    To manually create a pypi release, please run the following commands:
 
-Additional requirement: `wheel`, `twine` (for uploading), account on pypi with proper permissions.
+    Additional requirement: `wheel`, `twine` (for uploading), account on pypi with proper permissions.
 
-``` bash
-python setup.py sdist bdist_wheel
+    ``` bash
+    pip install -U build
+    python -m build --sdist --wheel
 
-# For pypi test (to check if some change to the installation did work)
-twine upload --repository-url https://test.pypi.org/legacy/ dist/*
+    # For pypi test (to check if some change to the installation did work)
+    twine upload --repository-url https://test.pypi.org/legacy/ dist/*
 
-# For production:
-twine upload dist/*
-```
+    # For production:
+    twine upload dist/*
+    ```
 
-Please don't push non-releases to the productive / real pypi instance.
+    Please don't push non-releases to the productive / real pypi instance.

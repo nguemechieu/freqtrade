@@ -1,12 +1,10 @@
-from typing import Any, Dict
+from typing import Any
 
 from freqtrade.enums import RunMode
 
 
-def start_webserver(args: Dict[str, Any]) -> None:
-    """
-    Main entry point for webserver mode
-    """
+def start_webserver(args: dict[str, Any]) -> None:
+    """Main entry point for webserver mode"""
     from freqtrade.configuration import setup_utils_configuration
     from freqtrade.rpc.api_server import ApiServer
 
