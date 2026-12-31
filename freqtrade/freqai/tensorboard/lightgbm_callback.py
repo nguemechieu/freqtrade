@@ -6,7 +6,8 @@ from freqtrade.freqai.tensorboard.tensorboard import TensorboardLogger
 class LightGBMTensorboardCallback:
     def __init__(self, logdir, activate: bool) -> None:
         self.activate = activate
-        self.logger = TensorboardLogger(logdir, activate)
+        self.logdir = logdir
+        self.logger: TensorboardLogger | None = None
 
     def __call__(self, env) -> None:
         if not self.activate:
@@ -16,9 +17,18 @@ class LightGBMTensorboardCallback:
         if not evals:
             return
 
-        for data_name, metric_name, value, _ in evals:
+        # Only create the writer in the process executing the callback.
+        if self.logger is None:
+            self.logger = TensorboardLogger(self.logdir, self.activate)
+
+        for data_name, metric_name, value, *_ in evals:
             self.logger.log_scalar(f"{data_name}-{metric_name}", value, env.iteration)
 
         end_iteration = getattr(env, "end_iteration", None)
         if end_iteration is not None and env.iteration + 1 >= end_iteration:
-            self.logger.close()
+            self.close()
+
+    def close(self) -> None:
+        if self.logger is not None:
+            logger, self.logger = self.logger, None
+            logger.close()

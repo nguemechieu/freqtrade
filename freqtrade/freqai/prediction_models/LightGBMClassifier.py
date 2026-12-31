@@ -6,7 +6,7 @@ from lightgbm import LGBMClassifier
 
 from freqtrade.freqai.base_models.BaseClassifierModel import BaseClassifierModel
 from freqtrade.freqai.data_kitchen import FreqaiDataKitchen
-from freqtrade.freqai.tensorboard import LightGBMCallback
+from freqtrade.freqai.tensorboard import LightGBMCallback, close_lightgbm_callbacks
 
 
 logger = logging.getLogger(__name__)
@@ -52,14 +52,17 @@ class LightGBMClassifier(BaseClassifierModel):
         callbacks: list[Callable[..., Any]] = []
         if LightGBMCallback is not None:
             callbacks = [LightGBMCallback(dk.data_path, activate_tensorboard)]
-        model.fit(
-            X=X,
-            y=y,
-            eval_set=eval_set,
-            sample_weight=train_weights,
-            eval_sample_weight=[test_weights],
-            init_model=init_model,
-            callbacks=callbacks,
-        )
+        try:
+            model.fit(
+                X=X,
+                y=y,
+                eval_set=eval_set,
+                sample_weight=train_weights,
+                eval_sample_weight=[test_weights],
+                init_model=init_model,
+                callbacks=callbacks,
+            )
+        finally:
+            close_lightgbm_callbacks(callbacks)
 
         return model

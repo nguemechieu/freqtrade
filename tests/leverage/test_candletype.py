@@ -15,6 +15,7 @@ from freqtrade.enums import CandleType
         ("futures", CandleType.FUTURES),
         ("mark", CandleType.MARK),
         ("premiumIndex", CandleType.PREMIUMINDEX),
+        ("premiumindex", CandleType.PREMIUMINDEX),
     ],
 )
 def test_CandleType_from_string(candle_type, expected):
@@ -31,3 +32,8 @@ def test_CandleType_from_string(candle_type, expected):
 )
 def test_CandleType_get_default(candle_type, expected):
     assert CandleType.get_default(candle_type) == expected
+
+
+def test_premiumindex_legacy_filename_spelling():
+    assert str(CandleType.PREMIUMINDEX) == "premiumindex"
+    assert CandleType.PREMIUMINDEX.value == "premiumIndex"

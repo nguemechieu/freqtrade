@@ -57,12 +57,11 @@ class LightGBMRegressorMultiTarget(BaseRegressionModel):
             init_models = [None] * y.shape[1]
 
         activate_tensorboard = self.freqai_info.get("activate_tensorboard", True)
-        callbacks = []
-        if LightGBMCallback is not None:
-            callbacks = [LightGBMCallback(dk.data_path, activate_tensorboard)]
-
         fit_params = []
         for i in range(len(eval_sets)):
+            callbacks = []
+            if LightGBMCallback is not None:
+                callbacks = [LightGBMCallback(dk.data_path / f"target_{i}", activate_tensorboard)]
             fit_params.append(
                 {
                     "eval_set": eval_sets[i],

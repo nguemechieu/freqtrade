@@ -4,6 +4,9 @@ There are two ways to train and deploy an adaptive machine learning model - live
 
 ![freqai-window](assets/freqai_moving-window.jpg)
 
+!!! Warning "Only load trusted models"
+    FreqAI's persisted models and prediction files are executable deserialization inputs, not ordinary data files. Keep the model directory writable only by the bot's operating-system account, and do not load model artifacts from unknown sources. LightGBM versions through 4.7.0 also have an [unpatched model-file vulnerability (CVE-2026-92786)](https://github.com/advisories/GHSA-fhjh-xqqj-cjf5) that can be triggered during feature-contribution (SHAP) prediction. Do not process untrusted LightGBM models or run feature-contribution prediction on them; use isolated training environments without exchange credentials where possible. These precautions reduce exposure but are not a substitute for a patched dependency.
+
 ## Live deployments
 
 FreqAI can be run dry/live using the following command:

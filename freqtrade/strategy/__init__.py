@@ -1,4 +1,3 @@
-# flake8: noqa: F401
 from freqtrade.exchange import (
     timeframe_to_minutes,
     timeframe_to_msecs,
@@ -39,6 +38,8 @@ __all__ = [
     "RealParameter",
     # timeframe helpers
     "timeframe_to_minutes",
+    "timeframe_to_msecs",
+    "timeframe_to_seconds",
     "timeframe_to_next_date",
     "timeframe_to_prev_date",
     # Strategy helper functions

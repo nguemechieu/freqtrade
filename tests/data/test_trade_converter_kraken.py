@@ -38,6 +38,12 @@ def test_import_kraken_trades_from_csv(testdatadir, tmp_path, caplog, default_co
 
     copytree(testdatadir / "kraken/trades_csv", tmp_path / "trades_csv")
 
+    # A header and invalid numeric data should not corrupt valid records in mixed CSV input.
+    with (tmp_path / "trades_csv" / "BCHEUR.csv").open("a") as f:
+        f.write("\ntimestamp,price,amount\n")
+        f.write("1672531450,not-a-price,1\n")
+        f.write("1672531451,10,not-an-amount\n")
+
     import_kraken_trades_from_csv(default_conf_usdt, "feather")
     assert log_has("Found csv files for BCHEUR.", caplog)
     assert log_has("Converting pairs: BCH/EUR.", caplog)
