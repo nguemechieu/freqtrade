@@ -1,5 +1,5 @@
-from datetime import datetime, timezone
-from typing import Any, ClassVar, Dict, Optional
+from datetime import UTC, datetime
+from typing import Any, ClassVar
 
 from sqlalchemy import ScalarResult, String, or_, select
 from sqlalchemy.orm import Mapped, mapped_column
@@ -9,9 +9,7 @@ from freqtrade.persistence.base import ModelBase, SessionType
 
 
 class PairLock(ModelBase):
-    """
-    Pair Locks database model.
-    """
+    """Pair Locks database model."""
 
     __tablename__ = "pairlocks"
     session: ClassVar[SessionType]
@@ -21,13 +19,18 @@ class PairLock(ModelBase):
     pair: Mapped[str] = mapped_column(String(25), nullable=False, index=True)
     # lock direction - long, short or * (for both)
     side: Mapped[str] = mapped_column(String(25), nullable=False, default="*")
-    reason: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
+    reason: Mapped[str | None] = mapped_column(String(255), nullable=True)
     # Time the pair was locked (start time)
     lock_time: Mapped[datetime] = mapped_column(nullable=False)
     # Time until the pair is locked (end time)
     lock_end_time: Mapped[datetime] = mapped_column(nullable=False, index=True)
 
     active: Mapped[bool] = mapped_column(nullable=False, default=True, index=True)
+
+    @property
+    def lock_end_time_utc(self) -> datetime:
+        """Lock end time with UTC timezoneinfo"""
+        return self.lock_end_time.replace(tzinfo=UTC)
 
     def __repr__(self) -> str:
         lock_time = self.lock_time.strftime(DATETIME_PRINT_FORMAT)
@@ -39,7 +42,7 @@ class PairLock(ModelBase):
 
     @staticmethod
     def query_pair_locks(
-        pair: Optional[str], now: datetime, side: str = "*"
+        pair: str | None, now: datetime, side: str | None = None
     ) -> ScalarResult["PairLock"]:
         """
         Get all currently active locks for this pair
@@ -53,9 +56,9 @@ class PairLock(ModelBase):
         ]
         if pair:
             filters.append(PairLock.pair == pair)
-        if side != "*":
+        if side is not None and side != "*":
             filters.append(or_(PairLock.side == side, PairLock.side == "*"))
-        else:
+        elif side is not None:
             filters.append(PairLock.side == "*")
 
         return PairLock.session.scalars(select(PairLock).filter(*filters))
@@ -64,16 +67,14 @@ class PairLock(ModelBase):
     def get_all_locks() -> ScalarResult["PairLock"]:
         return PairLock.session.scalars(select(PairLock))
 
-    def to_json(self) -> Dict[str, Any]:
+    def to_json(self) -> dict[str, Any]:
         return {
             "id": self.id,
             "pair": self.pair,
             "lock_time": self.lock_time.strftime(DATETIME_PRINT_FORMAT),
-            "lock_timestamp": int(self.lock_time.replace(tzinfo=timezone.utc).timestamp() * 1000),
+            "lock_timestamp": int(self.lock_time.replace(tzinfo=UTC).timestamp() * 1000),
             "lock_end_time": self.lock_end_time.strftime(DATETIME_PRINT_FORMAT),
-            "lock_end_timestamp": int(
-                self.lock_end_time.replace(tzinfo=timezone.utc).timestamp() * 1000
-            ),
+            "lock_end_timestamp": int(self.lock_end_time.replace(tzinfo=UTC).timestamp() * 1000),
             "reason": self.reason,
             "side": self.side,
             "active": self.active,

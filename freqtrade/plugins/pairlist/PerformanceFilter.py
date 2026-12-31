@@ -1,48 +1,30 @@
-"""
-Performance pair list filter
-"""
+"""Performance pair list filter"""
 
 import logging
-from typing import Any, Dict, List
+from datetime import timedelta
 
 import pandas as pd
 
-from freqtrade.constants import Config
-from freqtrade.exchange.types import Tickers
+from freqtrade.exchange.exchange_types import Tickers
 from freqtrade.persistence import Trade
-from freqtrade.plugins.pairlist.IPairList import IPairList, PairlistParameter
+from freqtrade.plugins.pairlist.IPairList import IPairList, PairlistParameter, SupportsBacktesting
+from freqtrade.util.datetime_helpers import dt_now
 
 
 logger = logging.getLogger(__name__)
 
 
 class PerformanceFilter(IPairList):
-    def __init__(
-        self,
-        exchange,
-        pairlistmanager,
-        config: Config,
-        pairlistconfig: Dict[str, Any],
-        pairlist_pos: int,
-    ) -> None:
-        super().__init__(exchange, pairlistmanager, config, pairlistconfig, pairlist_pos)
+    supports_backtesting = SupportsBacktesting.NO_ACTION
 
-        self._minutes = pairlistconfig.get("minutes", 0)
-        self._min_profit = pairlistconfig.get("min_profit")
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
 
-    @property
-    def needstickers(self) -> bool:
-        """
-        Boolean property defining if tickers are necessary.
-        If no Pairlist requires tickers, an empty List is passed
-        as tickers argument to filter_pairlist
-        """
-        return False
+        self._minutes = self._pairlistconfig.get("minutes", 0)
+        self._min_profit = self._pairlistconfig.get("min_profit")
 
     def short_desc(self) -> str:
-        """
-        Short allowlist method description - used for startup-messages
-        """
+        """Short allowlist method description - used for startup-messages"""
         return f"{self.name} - Sorting pairs by performance."
 
     @staticmethod
@@ -50,7 +32,7 @@ class PerformanceFilter(IPairList):
         return "Filter pairs by performance."
 
     @staticmethod
-    def available_parameters() -> Dict[str, PairlistParameter]:
+    def available_parameters() -> dict[str, PairlistParameter]:
         return {
             "minutes": {
                 "type": "number",
@@ -66,7 +48,7 @@ class PerformanceFilter(IPairList):
             },
         }
 
-    def filter_pairlist(self, pairlist: List[str], tickers: Tickers) -> List[str]:
+    def filter_pairlist(self, pairlist: list[str], tickers: Tickers) -> list[str]:
         """
         Filters and sorts pairlist and returns the allowlist again.
         Called on each bot iteration - please use internal caching if necessary
@@ -76,7 +58,12 @@ class PerformanceFilter(IPairList):
         """
         # Get the trading performance for pairs from database
         try:
-            performance = pd.DataFrame(Trade.get_overall_performance(self._minutes))
+            start_date = (
+                dt_now() - timedelta(minutes=self._minutes)
+                if self._minutes and self._minutes > 0
+                else None
+            )
+            performance = pd.DataFrame(Trade.get_overall_performance(start_date))
         except AttributeError:
             # Performancefilter does not work in backtesting.
             self.log_once("PerformanceFilter is not available in this mode.", logger.warning)

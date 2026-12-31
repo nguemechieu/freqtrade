@@ -1,16 +1,15 @@
-from enum import Enum
+from enum import StrEnum
 
 
-class RunMode(Enum):
+class RunMode(StrEnum):
     """
     Bot running mode (backtest, hyperopt, ...)
-    can be "live", "dry-run", "backtest", "edge", "hyperopt".
+    can be "live", "dry-run", "backtest", "hyperopt".
     """
 
     LIVE = "live"
     DRY_RUN = "dry_run"
     BACKTEST = "backtest"
-    EDGE = "edge"
     HYPEROPT = "hyperopt"
     UTIL_EXCHANGE = "util_exchange"
     UTIL_NO_EXCHANGE = "util_no_exchange"
@@ -20,5 +19,5 @@ class RunMode(Enum):
 
 
 TRADE_MODES = [RunMode.LIVE, RunMode.DRY_RUN]
-OPTIMIZE_MODES = [RunMode.BACKTEST, RunMode.EDGE, RunMode.HYPEROPT]
+OPTIMIZE_MODES = [RunMode.BACKTEST, RunMode.HYPEROPT]
 NON_UTIL_MODES = TRADE_MODES + OPTIMIZE_MODES
