@@ -11,6 +11,7 @@ ENV FT_APP_ENV="docker"
 # Prepare environment
 RUN mkdir /freqtrade \
   && apt-get update \
+  && apt-get -y upgrade --with-new-pkgs \
   && apt-get -y install --no-install-recommends sudo libatlas3-base curl sqlite3 libgomp1 \
   && apt-get clean \
   && rm -rf /var/lib/apt/lists/* \
@@ -18,7 +19,7 @@ RUN mkdir /freqtrade \
   && chown ftuser:ftuser /freqtrade \
   # Allow sudoers
   && echo "ftuser ALL=(ALL) NOPASSWD: /bin/chown" >> /etc/sudoers \
-  && pip install --upgrade pip
+  && python -m pip install --no-cache-dir --upgrade pip setuptools==84.2.1
 
 WORKDIR /freqtrade
 
@@ -28,7 +29,7 @@ RUN  apt-get update \
   && apt-get -y install --no-install-recommends build-essential libssl-dev git libffi-dev libgfortran5 pkg-config cmake gcc \
   && apt-get clean \
   && rm -rf /var/lib/apt/lists/* \
-  && pip install --upgrade pip wheel
+  && python -m pip install --no-cache-dir --upgrade pip wheel setuptools==84.2.1
 
 # Install dependencies
 COPY --chown=ftuser:ftuser requirements.txt requirements-hyperopt.txt /freqtrade/
