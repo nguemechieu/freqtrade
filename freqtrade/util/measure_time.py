@@ -1,17 +1,15 @@
 import logging
 import time
-from typing import Callable
+from collections.abc import Callable
 
-from cachetools import TTLCache
+from freqtrade.util import FtTTLCache
 
 
 logger = logging.getLogger(__name__)
 
 
 class MeasureTime:
-    """
-    Measure the time of a block of code and call a callback if the time limit is exceeded.
-    """
+    """Measure the time of a block of code and call a callback if the time limit is exceeded."""
 
     def __init__(
         self, callback: Callable[[float, float], None], time_limit: float, ttl: int = 3600 * 4
@@ -27,7 +25,7 @@ class MeasureTime:
         """
         self._callback = callback
         self._time_limit = time_limit
-        self.__cache: TTLCache = TTLCache(maxsize=1, ttl=ttl)
+        self.__cache: FtTTLCache = FtTTLCache(maxsize=1, ttl=ttl)
 
     def __enter__(self):
         self._start = time.time()

@@ -1,24 +1,20 @@
-"""
-This module loads custom exchanges
-"""
+"""This module loads custom exchanges"""
 
 import logging
 from inspect import isclass
-from typing import Any, Dict, List, Optional
+from typing import Any
 
 import freqtrade.exchange as exchanges
 from freqtrade.constants import Config, ExchangeConfig
 from freqtrade.exchange import MAP_EXCHANGE_CHILDCLASS, Exchange
-from freqtrade.resolvers import IResolver
+from freqtrade.resolvers.iresolver import IResolver
 
 
 logger = logging.getLogger(__name__)
 
 
 class ExchangeResolver(IResolver):
-    """
-    This class contains all the logic to load a custom exchange class
-    """
+    """This class contains all the logic to load a custom exchange class"""
 
     object_type = Exchange
 
@@ -26,7 +22,7 @@ class ExchangeResolver(IResolver):
     def load_exchange(
         config: Config,
         *,
-        exchange_config: Optional[ExchangeConfig] = None,
+        exchange_config: ExchangeConfig | None = None,
         validate: bool = True,
         load_leverage_tiers: bool = False,
     ) -> Exchange:
@@ -52,7 +48,8 @@ class ExchangeResolver(IResolver):
             )
         except ImportError:
             logger.info(
-                f"No {exchange_name} specific subclass found. Using the generic class instead."
+                f"No {exchange_name} specific subclass found. "
+                "Using the generic exchange class instead."
             )
         if not exchange:
             exchange = Exchange(
@@ -76,7 +73,7 @@ class ExchangeResolver(IResolver):
 
             exchange = ex_class(**kwargs)
             if exchange:
-                logger.info(f"Using resolved exchange '{exchange_name}'...")
+                logger.info(f"Using resolved exchange class '{exchange_name}' ...")
                 return exchange
         except AttributeError:
             # Pass and raise ImportError instead
@@ -90,7 +87,7 @@ class ExchangeResolver(IResolver):
     @classmethod
     def search_all_objects(
         cls, config: Config, enum_failed: bool, recursive: bool = False
-    ) -> List[Dict[str, Any]]:
+    ) -> list[dict[str, Any]]:
         """
         Searches for valid objects
         :param config: Config object

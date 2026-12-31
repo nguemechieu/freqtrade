@@ -1,0 +1,141 @@
+name: Create release PR
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
+jobs:
+  release-pr:
+    name: "Create release PR"
+    runs-on: ubuntu-26.04
+    if: github.repository == 'freqtrade/freqtrade' && github.ref == 'refs/heads/develop'
+    environment:
+      name: release
+
+    steps:
+      # App token - GITHUB_TOKEN pushes / PRs don't trigger CI.
+      - uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        id: app-token
+        with:
+          client-id: ${{ vars.RELEASE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+          permission-workflows: write
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: develop
+          fetch-depth: 0
+          # Needed to push the release branch.
+          persist-credentials: true
+          token: ${{ steps.app-token.outputs.token }}
+
+      - name: Configure git
+        # set Author / committer to the user who triggered the workflow.
+        run: |
+          git config user.name "$GITHUB_ACTOR"
+          git config user.email "${GITHUB_ACTOR_ID}+${GITHUB_ACTOR}@users.noreply.github.com"
+
+      - name: Create release branch
+        run: |
+          if git ls-remote --exit-code --heads origin new_release > /dev/null; then
+            echo "Branch new_release already exists on origin - aborting."
+            exit 1
+          fi
+          git checkout -b new_release
+          git merge --no-edit -Xours origin/stable
+
+      - name: Bump version
+        id: version
+        run: |
+          sed -i -E 's/^(__version__ = "[0-9.]+)-dev"/\1"/' freqtrade/__init__.py ft_client/freqtrade_client/__init__.py
+          FT_VERSION=$(grep -oP '^__version__ = "\K[^"]+' freqtrade/__init__.py)
+          if [[ "$FT_VERSION" == *-dev ]]; then
+            echo "Version ${FT_VERSION} still has the -dev suffix - aborting."
+            exit 1
+          fi
+          echo "New Version: ${FT_VERSION}"
+          git commit -m "chore: bump version to $FT_VERSION" freqtrade/__init__.py ft_client/freqtrade_client/__init__.py
+          echo "version=${FT_VERSION}" >> "$GITHUB_OUTPUT"
+
+      - name: Build PR body
+        run: |
+          template=$(<docs/includes/release_template.md)
+          changelog=$(git log --oneline --no-decorate --no-merges origin/stable..new_release)
+
+          printf '%s\n' "${template/"<Paste your changelog here>"/"$changelog"}" > "$RUNNER_TEMP/pr_body.md"
+          cat "$RUNNER_TEMP/pr_body.md"
+
+      - name: Push release branch
+        id: push
+        run: git push -u origin new_release
+
+      - name: Create PR
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          FT_VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          gh pr create \
+            --repo "$GITHUB_REPOSITORY" \
+            --base stable \
+            --head new_release \
+            --title "New release ${FT_VERSION}" \
+            --assignee "$GITHUB_ACTOR" \
+            --body-file "$RUNNER_TEMP/pr_body.md"
+
+      - name: Create develop version bump PR
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          FT_VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          # 2026.11 -> 2026.12-dev, 2026.12 -> 2027.1-dev. Point releases (2026.11.1) behave like 2026.11.
+          IFS=. read -r year month _ <<< "$FT_VERSION"
+          if (( month == 12 )); then
+            NEXT_VERSION="$(( year + 1 )).1-dev"
+          else
+            NEXT_VERSION="${year}.$(( month + 1 ))-dev"
+          fi
+          branch="maint/bump-${NEXT_VERSION}"
+          echo "Next develop version: ${NEXT_VERSION}"
+
+          if git ls-remote --exit-code --heads origin "$branch" > /dev/null; then
+            echo "Branch ${branch} already exists on origin - skipping."
+            exit 0
+          fi
+
+          git checkout --no-track -b "$branch" origin/develop
+          sed -i -E "s/^__version__ = \"[^\"]+\"/__version__ = \"${NEXT_VERSION}\"/" freqtrade/__init__.py ft_client/freqtrade_client/__init__.py
+          if git diff --quiet; then
+            echo "develop is already at ${NEXT_VERSION} - skipping."
+            exit 0
+          fi
+          git commit -m "chore: bump version to $NEXT_VERSION" freqtrade/__init__.py ft_client/freqtrade_client/__init__.py
+          git push origin "$branch"
+
+          gh pr create \
+            --repo "$GITHUB_REPOSITORY" \
+            --base develop \
+            --head "$branch" \
+            --title "chore: bump version to ${NEXT_VERSION}" \
+            --assignee "$GITHUB_ACTOR" \
+            --label "Tech maintenance" \
+            --body "Bump the develop version after creating the ${FT_VERSION} release PR."
+
+      # Remove the pushed branch if PR creation failed, so the workflow can simply be re-run.
+      - name: Delete release branch on failure
+        if: failure() && steps.push.outcome == 'success'
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+        run: |
+          # A timed-out request may still have created the PR - keep the branch in that case.
+          if [[ -n "$(gh pr list --repo "$GITHUB_REPOSITORY" --head new_release --state open --json number --jq '.[].number')" ]]; then
+            echo "PR for new_release exists - keeping the branch."
+            exit 0
+          fi
+          git push origin --delete new_release

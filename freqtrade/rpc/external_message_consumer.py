@@ -8,8 +8,9 @@ from it
 import asyncio
 import logging
 import socket
+from collections.abc import Callable
 from threading import Thread
-from typing import TYPE_CHECKING, Any, Callable, Dict, List, TypedDict, Union
+from typing import Any, TypedDict
 
 import websockets
 from pydantic import ValidationError
@@ -31,22 +32,19 @@ from freqtrade.rpc.api_server.ws_schemas import (
 )
 
 
-if TYPE_CHECKING:
-    import websockets.connect
-
-
 class Producer(TypedDict):
     name: str
     host: str
     port: int
     secure: bool
     ws_token: str
+    request_full_dataframe: bool
 
 
 logger = logging.getLogger(__name__)
 
 
-def schema_to_dict(schema: Union[WSMessageSchema, WSRequestSchema]):
+def schema_to_dict(schema: WSMessageSchema | WSRequestSchema):
     return schema.model_dump(exclude_none=True)
 
 
@@ -56,7 +54,7 @@ class ExternalMessageConsumer:
     other freqtrade bot's
     """
 
-    def __init__(self, config: Dict[str, Any], dataprovider: DataProvider):
+    def __init__(self, config: dict[str, Any], dataprovider: DataProvider):
         self._config = config
         self._dp = dataprovider
 
@@ -69,7 +67,7 @@ class ExternalMessageConsumer:
         self._emc_config = self._config.get("external_message_consumer", {})
 
         self.enabled = self._emc_config.get("enabled", False)
-        self.producers: List[Producer] = self._emc_config.get("producers", [])
+        self.producers: list[Producer] = self._emc_config.get("producers", [])
 
         self.wait_timeout = self._emc_config.get("wait_timeout", 30)  # in seconds
         self.ping_timeout = self._emc_config.get("ping_timeout", 10)  # in seconds
@@ -82,32 +80,18 @@ class ExternalMessageConsumer:
         # as the websockets client expects bytes.
         self.message_size_limit = self._emc_config.get("message_size_limit", 8) << 20
 
-        # Setting these explicitly as they probably shouldn't be changed by a user
-        # Unless we somehow integrate this with the strategy to allow creating
-        # callbacks for the messages
-        self.topics = [RPCMessageType.WHITELIST, RPCMessageType.ANALYZED_DF]
-
-        # Allow setting data for each initial request
-        self._initial_requests: List[WSRequestSchema] = [
-            WSSubscribeRequest(data=self.topics),
-            WSWhitelistRequest(),
-            WSAnalyzedDFRequest(),
-        ]
-
         # Specify which function to use for which RPCMessageType
-        self._message_handlers: Dict[str, Callable[[str, WSMessageSchema], None]] = {
+        self._message_handlers: dict[str, Callable[[str, WSMessageSchema], None]] = {
             RPCMessageType.WHITELIST: self._consume_whitelist_message,
             RPCMessageType.ANALYZED_DF: self._consume_analyzed_df_message,
         }
 
-        self._channel_streams: Dict[str, MessageStream] = {}
+        self._channel_streams: dict[str, MessageStream] = {}
 
         self.start()
 
     def start(self):
-        """
-        Start the main internal loop in another thread to run coroutines
-        """
+        """Start the main internal loop in another thread to run coroutines"""
         if self._thread and self._loop:
             return
 
@@ -121,35 +105,36 @@ class ExternalMessageConsumer:
         self._main_task = asyncio.run_coroutine_threadsafe(self._main(), loop=self._loop)
 
     def shutdown(self):
-        """
-        Shutdown the loop, thread, and tasks
-        """
+        """Shutdown the loop, thread, and tasks"""
         if self._thread and self._loop:
             logger.info("Stopping ExternalMessageConsumer")
             self._running = False
 
             self._channel_streams = {}
 
-            if self._sub_tasks:
-                # Cancel sub tasks
-                for task in self._sub_tasks:
-                    task.cancel()
+            asyncio.run_coroutine_threadsafe(self._shutdown_async(), loop=self._loop)
 
-            if self._main_task:
-                # Cancel the main task
-                self._main_task.cancel()
-
-            self._thread.join()
+            self._thread.join(timeout=5)
 
             self._thread = None
             self._loop = None
             self._sub_tasks = None
             self._main_task = None
 
+    async def _shutdown_async(self):
+        """Cancel all tasks, let them finish, then stop the loop."""
+        if self._sub_tasks:
+            for task in self._sub_tasks:
+                task.cancel()
+            await asyncio.gather(*self._sub_tasks, return_exceptions=True)
+
+        if self._main_task:
+            self._main_task.cancel()
+
+        self._loop.stop()
+
     async def _main(self):
-        """
-        The main task coroutine
-        """
+        """The main task coroutine"""
         lock = asyncio.Lock()
 
         try:
@@ -164,7 +149,8 @@ class ExternalMessageConsumer:
             pass
         finally:
             # Stop the loop once we are done
-            self._loop.stop()
+            if self._loop:
+                self._loop.stop()
 
     async def _handle_producer_connection(self, producer: Producer, lock: asyncio.Lock):
         """
@@ -206,7 +192,7 @@ class ExternalMessageConsumer:
                         # Run the channel tasks while connected
                         await channel.run_channel_tasks(
                             self._receive_messages(channel, producer, lock),
-                            self._send_requests(channel, self._channel_streams[name]),
+                            self._send_requests(channel, self._channel_streams[name], producer),
                         )
 
             except (websockets.exceptions.InvalidURI, ValueError) as e:
@@ -216,8 +202,7 @@ class ExternalMessageConsumer:
             except (
                 socket.gaierror,
                 ConnectionRefusedError,
-                websockets.exceptions.InvalidStatusCode,
-                websockets.exceptions.InvalidMessage,
+                websockets.exceptions.InvalidHandshake,
             ) as e:
                 logger.error(f"Connection Refused - {e} retrying in {self.sleep_time}s")
                 await asyncio.sleep(self.sleep_time)
@@ -238,9 +223,28 @@ class ExternalMessageConsumer:
                 await asyncio.sleep(self.sleep_time)
                 continue
 
-    async def _send_requests(self, channel: WebSocketChannel, channel_stream: MessageStream):
+    def _get_initial_requests(self, producer: Producer) -> list[WSRequestSchema]:
+        """
+        Build the initial requests sent to a producer after connecting.
+        Producers with `request_full_dataframe` set send the full analyzed dataframe
+        on every update instead of incremental (single candle) updates.
+        """
+        df_topic = (
+            RPCMessageType.FULL_ANALYZED_DF
+            if producer.get("request_full_dataframe", False)
+            else RPCMessageType.ANALYZED_DF
+        )
+        return [
+            WSSubscribeRequest(data=[RPCMessageType.WHITELIST, df_topic]),
+            WSWhitelistRequest(),
+            WSAnalyzedDFRequest(data={"limit": self.initial_candle_limit, "pair": None}),
+        ]
+
+    async def _send_requests(
+        self, channel: WebSocketChannel, channel_stream: MessageStream, producer: Producer
+    ):
         # Send the initial requests
-        for init_request in self._initial_requests:
+        for init_request in self._get_initial_requests(producer):
             await channel.send(schema_to_dict(init_request))
 
         # Now send any subsequent requests published to
@@ -270,7 +274,7 @@ class ExternalMessageConsumer:
                 except Exception as e:
                     logger.exception(f"Error handling producer message: {e}")
 
-            except (asyncio.TimeoutError, websockets.exceptions.ConnectionClosed):
+            except (TimeoutError, websockets.exceptions.ConnectionClosed):
                 # We haven't received data yet. Check the connection and continue.
                 try:
                     # ping
@@ -286,9 +290,7 @@ class ExternalMessageConsumer:
                     logger.debug(e, exc_info=e)
                     raise
 
-    def send_producer_request(
-        self, producer_name: str, request: Union[WSRequestSchema, Dict[str, Any]]
-    ):
+    def send_producer_request(self, producer_name: str, request: WSRequestSchema | dict[str, Any]):
         """
         Publish a message to the producer's message stream to be
         sent by the channel task.
@@ -302,10 +304,8 @@ class ExternalMessageConsumer:
         if channel_stream := self._channel_streams.get(producer_name):
             channel_stream.publish(request)
 
-    def handle_producer_message(self, producer: Producer, message: Dict[str, Any]):
-        """
-        Handles external messages from a Producer
-        """
+    def handle_producer_message(self, producer: Producer, message: dict[str, Any]):
+        """Handles external messages from a Producer"""
         producer_name = producer.get("name", "default")
 
         try:
@@ -377,7 +377,9 @@ class ExternalMessageConsumer:
             # We want an overlap in candles in case some data has changed
             n_missing += 1
             # Set to None for all candles if we missed a full df's worth of candles
-            n_missing = n_missing if n_missing < FULL_DATAFRAME_THRESHOLD else 1500
+            n_missing = (
+                n_missing if n_missing < FULL_DATAFRAME_THRESHOLD else self.initial_candle_limit
+            )
 
             logger.warning(
                 f"Holes in data or no existing df, requesting {n_missing} candles "

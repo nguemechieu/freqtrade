@@ -39,6 +39,18 @@ class StrategyUpdater:
         "sell": "exit",
     }
 
+    # Update function names.
+    # example: `np.NaN` was removed in the NumPy 2.0 release. Use `np.nan` instead.
+    module_replacements = {
+        "numpy": {
+            "aliases": set(),
+            "replacements": [
+                ("NaN", "nan"),
+                ("NAN", "nan"),
+            ],
+        }
+    }
+
     # create a dictionary that maps the old column names to the new ones
     rename_dict = {"buy": "enter_long", "sell": "exit_long", "buy_tag": "enter_tag"}
 
@@ -54,8 +66,7 @@ class StrategyUpdater:
         target_file = Path.joinpath(strategies_backup_folder, strategy_obj["location_rel"])
 
         # read the file
-        with Path(source_file).open("r") as f:
-            old_code = f.read()
+        old_code = Path(source_file).read_text(encoding="utf-8")
         if not strategies_backup_folder.is_dir():
             Path(strategies_backup_folder).mkdir(parents=True, exist_ok=True)
 
@@ -68,8 +79,7 @@ class StrategyUpdater:
         # update the code
         new_code = self.update_code(old_code)
         # write the modified code to the destination folder
-        with Path(source_file).open("w") as f:
-            f.write(new_code)
+        Path(source_file).write_text(new_code, encoding="utf-8")
 
     # define the function to update the code
     def update_code(self, code):
@@ -83,7 +93,7 @@ class StrategyUpdater:
         return updated_code
 
     # function that uses the ast module to update the code
-    def modify_ast(self, tree):  # noqa
+    def modify_ast(self, tree):
         # use the visitor to update the names and functions in the AST
         NameUpdater().visit(tree)
 
@@ -105,9 +115,8 @@ class StrategyUpdater:
 class NameUpdater(ast_comments.NodeTransformer):
     def generic_visit(self, node):
         # space is not yet transferred from buy/sell to entry/exit and thereby has to be skipped.
-        if isinstance(node, ast_comments.keyword):
-            if node.arg == "space":
-                return node
+        if isinstance(node, ast_comments.keyword) and node.arg == "space":
+            return node
 
         # from here on this is the original function.
         for field, old_value in ast_comments.iter_fields(node):
@@ -153,16 +162,24 @@ class NameUpdater(ast_comments.NodeTransformer):
     def visit_Name(self, node):
         # if the name is in the mapping, update it
         node.id = self.check_dict(StrategyUpdater.name_mapping, node.id)
+
+        for info in StrategyUpdater.module_replacements.values():
+            for old_attr, new_attr in info["replacements"]:
+                if node.id == old_attr:
+                    node.id = new_attr
         return node
 
     def visit_Import(self, node):
-        # do not update the names in import statements
+        for alias in node.names:
+            if alias.name in StrategyUpdater.module_replacements:
+                as_name = alias.asname or alias.name
+                StrategyUpdater.module_replacements[alias.name]["aliases"].add(as_name)
         return node
 
     def visit_ImportFrom(self, node):
-        # if hasattr(node, "module"):
-        #    if node.module == "freqtrade.strategy.hyper":
-        #        node.module = "freqtrade.strategy"
+        if node.module in StrategyUpdater.module_replacements:
+            mod = node.module
+            StrategyUpdater.module_replacements[node.module]["aliases"].add(mod)
         return node
 
     def visit_If(self, node: ast_comments.If):
@@ -182,6 +199,12 @@ class NameUpdater(ast_comments.NodeTransformer):
             and node.attr == "nr_of_successful_buys"
         ):
             node.attr = "nr_of_successful_entries"
+        if isinstance(node.value, ast_comments.Name):
+            for info in StrategyUpdater.module_replacements.values():
+                if node.value.id in info["aliases"]:
+                    for old_attr, new_attr in info["replacements"]:
+                        if node.attr == old_attr:
+                            node.attr = new_attr
         return node
 
     def visit_ClassDef(self, node):
@@ -213,15 +236,16 @@ class NameUpdater(ast_comments.NodeTransformer):
         return node
 
     def visit_Subscript(self, node):
-        if isinstance(node.slice, ast_comments.Constant):
-            if node.slice.value in StrategyUpdater.rename_dict:
-                # Replace the slice attributes with the values from rename_dict
-                node.slice.value = StrategyUpdater.rename_dict[node.slice.value]
+        if (
+            isinstance(node.slice, ast_comments.Constant)
+            and node.slice.value in StrategyUpdater.rename_dict
+        ):
+            # Replace the slice attributes with the values from rename_dict
+            node.slice.value = StrategyUpdater.rename_dict[node.slice.value]
         if hasattr(node.slice, "elts"):
             self.visit_elts(node.slice.elts)
-        if hasattr(node.slice, "value"):
-            if hasattr(node.slice.value, "elts"):
-                self.visit_elts(node.slice.value.elts)
+        if hasattr(node.slice, "value") and hasattr(node.slice.value, "elts"):
+            self.visit_elts(node.slice.value.elts)
         return node
 
     # elts can have elts (technically recursively)

@@ -1,11 +1,12 @@
 import logging
-from typing import Any, Dict
+from typing import Any
 
 from lightgbm import LGBMClassifier
 
 from freqtrade.freqai.base_models.BaseClassifierModel import BaseClassifierModel
 from freqtrade.freqai.base_models.FreqaiMultiOutputClassifier import FreqaiMultiOutputClassifier
 from freqtrade.freqai.data_kitchen import FreqaiDataKitchen
+from freqtrade.freqai.tensorboard import LightGBMCallback
 
 
 logger = logging.getLogger(__name__)
@@ -21,7 +22,7 @@ class LightGBMClassifierMultiTarget(BaseClassifierModel):
     top level config.json file.
     """
 
-    def fit(self, data_dictionary: Dict, dk: FreqaiDataKitchen, **kwargs) -> Any:
+    def fit(self, data_dictionary: dict, dk: FreqaiDataKitchen, **kwargs) -> Any:
         """
         User sets up the training and test data to fit their desired model here
         :param data_dictionary: the dictionary holding all data for train, test,
@@ -53,6 +54,11 @@ class LightGBMClassifierMultiTarget(BaseClassifierModel):
         else:
             init_models = [None] * y.shape[1]
 
+        activate_tensorboard = self.freqai_info.get("activate_tensorboard", True)
+        callbacks = []
+        if LightGBMCallback is not None:
+            callbacks = [LightGBMCallback(dk.data_path, activate_tensorboard)]
+
         fit_params = []
         for i in range(len(eval_sets)):
             fit_params.append(
@@ -60,6 +66,7 @@ class LightGBMClassifierMultiTarget(BaseClassifierModel):
                     "eval_set": eval_sets[i],
                     "eval_sample_weight": eval_weights,
                     "init_model": init_models[i],
+                    "callbacks": callbacks,
                 }
             )
 

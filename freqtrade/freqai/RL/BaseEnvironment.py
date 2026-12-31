@@ -2,7 +2,6 @@ import logging
 import random
 from abc import abstractmethod
 from enum import Enum
-from typing import List, Optional, Type, Union
 
 import gymnasium as gym
 import numpy as np
@@ -18,9 +17,7 @@ logger = logging.getLogger(__name__)
 
 
 class BaseActions(Enum):
-    """
-    Default action space, mostly used for type handling.
-    """
+    """Default action space, mostly used for type handling."""
 
     Neutral = 0
     Long_enter = 1
@@ -47,19 +44,20 @@ class BaseEnvironment(gym.Env):
 
     def __init__(
         self,
-        df: DataFrame = DataFrame(),
-        prices: DataFrame = DataFrame(),
-        reward_kwargs: dict = {},
+        *,
+        df: DataFrame,
+        prices: DataFrame,
+        reward_kwargs: dict,
         window_size=10,
         starting_point=True,
-        id: str = "baseenv-1",
+        id: str = "baseenv-1",  # noqa: A002
         seed: int = 1,
-        config: dict = {},
+        config: dict,
         live: bool = False,
         fee: float = 0.0015,
         can_short: bool = False,
         pair: str = "",
-        df_raw: DataFrame = DataFrame(),
+        df_raw: DataFrame,
     ):
         """
         Initializes the training/eval environment.
@@ -89,7 +87,7 @@ class BaseEnvironment(gym.Env):
             self.fee = fee
 
         # set here to default 5Ac, but all children envs can override this
-        self.actions: Type[Enum] = BaseActions
+        self.actions: type[Enum] = BaseActions
         self.tensorboard_metrics: dict = {}
         self.can_short: bool = can_short
         self.live: bool = live
@@ -140,7 +138,7 @@ class BaseEnvironment(gym.Env):
         self._end_tick: int = len(self.prices) - 1
         self._done: bool = False
         self._current_tick: int = self._start_tick
-        self._last_trade_tick: Optional[int] = None
+        self._last_trade_tick: int | None = None
         self._position = Positions.Neutral
         self._position_history: list = [None]
         self.total_reward: float = 0
@@ -159,11 +157,9 @@ class BaseEnvironment(gym.Env):
 
     @abstractmethod
     def set_action_space(self):
-        """
-        Unique to the environment action count. Must be inherited.
-        """
+        """Unique to the environment action count. Must be inherited."""
 
-    def action_masks(self) -> List[bool]:
+    def action_masks(self) -> list[bool]:
         return [self._is_valid(action.value) for action in self.actions]
 
     def seed(self, seed: int = 1):
@@ -173,8 +169,8 @@ class BaseEnvironment(gym.Env):
     def tensorboard_log(
         self,
         metric: str,
-        value: Optional[Union[int, float]] = None,
-        inc: Optional[bool] = None,
+        value: float | None = None,
+        inc: bool | None = None,
         category: str = "custom",
     ):
         """
@@ -196,7 +192,7 @@ class BaseEnvironment(gym.Env):
         :param inc: (deprecated) sets whether the `value` is incremented or not
         :param category: `metric` category
         """
-        increment = True if value is None else False
+        increment = value is None
         value = 1 if increment else value
 
         if category not in self.tensorboard_metrics:
@@ -211,9 +207,7 @@ class BaseEnvironment(gym.Env):
         self.tensorboard_metrics = {}
 
     def reset(self, seed=None):
-        """
-        Reset is called at the beginning of every episode
-        """
+        """Reset is called at the beginning of every episode"""
         self.reset_tensorboard_log()
 
         self._done = False
@@ -245,9 +239,7 @@ class BaseEnvironment(gym.Env):
 
     @abstractmethod
     def step(self, action: int):
-        """
-        Step depends on action types, this must be inherited.
-        """
+        """Step depends on action types, this must be inherited."""
         return
 
     def _get_observation(self):
@@ -274,18 +266,14 @@ class BaseEnvironment(gym.Env):
             return features_window
 
     def get_trade_duration(self):
-        """
-        Get the trade duration if the agent is in a trade
-        """
+        """Get the trade duration if the agent is in a trade"""
         if self._last_trade_tick is None:
             return 0
         else:
             return self._current_tick - self._last_trade_tick
 
     def get_unrealized_profit(self):
-        """
-        Get the unrealized profit if the agent is in a trade
-        """
+        """Get the unrealized profit if the agent is in a trade"""
         if self._last_trade_tick is None:
             return 0.0
 
@@ -327,7 +315,7 @@ class BaseEnvironment(gym.Env):
 
     def _update_history(self, info):
         if not self.history:
-            self.history = {key: [] for key in info.keys()}
+            self.history = {key: [] for key in info}
 
         for key, value in info.items():
             self.history[key].append(value)
@@ -350,9 +338,7 @@ class BaseEnvironment(gym.Env):
         """
 
     def _update_unrealized_total_profit(self):
-        """
-        Update the unrealized total profit in case of episode end.
-        """
+        """Update the unrealized total profit in case of episode end."""
         if self._position in (Positions.Long, Positions.Short):
             pnl = self.get_unrealized_profit()
             if self.compound_trades:
@@ -375,7 +361,7 @@ class BaseEnvironment(gym.Env):
     def current_price(self) -> float:
         return self.prices.iloc[self._current_tick].open
 
-    def get_actions(self) -> Type[Enum]:
+    def get_actions(self) -> type[Enum]:
         """
         Used by SubprocVecEnv to get actions from
         initialized env for tensorboard callback
