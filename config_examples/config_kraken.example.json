@@ -1,4 +1,5 @@
 {
+    "$schema": "https://schema.freqtrade.io/schema.json",
     "max_open_trades": 5,
     "stake_currency": "EUR",
     "stake_amount": 10,
@@ -30,8 +31,8 @@
     },
     "exchange": {
         "name": "kraken",
-        "key": "your_exchange_key",
-        "secret": "your_exchange_key",
+        "api_key": "your_exchange_api_key",
+        "secret": "your_exchange_secret",
         "ccxt_config": {},
         "ccxt_async_config": {
         },
@@ -74,7 +75,7 @@
         "listen_ip_address": "127.0.0.1",
         "listen_port": 8080,
         "verbosity": "error",
-        "jwt_secret_key": "somethingrandom",
+        "jwt_secret_key": "somethingRandomSomethingRandom123",
         "CORS_origins": [],
         "username": "freqtrader",
         "password": "SuperSecurePassword"

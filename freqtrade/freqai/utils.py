@@ -1,7 +1,7 @@
 import logging
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Dict
+from typing import Any
 
 import numpy as np
 import pandas as pd
@@ -36,7 +36,7 @@ def download_all_data_for_training(dp: DataProvider, config: Config) -> None:
         p
         for p in dp._exchange.get_markets(
             tradable_only=True, active_only=not config.get("include_inactive")
-        ).keys()
+        )
     ]
 
     all_pairs = dynamic_expand_pairlist(config, markets)
@@ -64,15 +64,14 @@ def get_required_data_timerange(config: Config) -> TimeRange:
     Used to compute the required data download time range
     for auto data-download in FreqAI
     """
-    time = datetime.now(tz=timezone.utc).timestamp()
+    time = datetime.now(tz=UTC).timestamp()
 
     timeframes = config["freqai"]["feature_parameters"].get("include_timeframes")
 
     max_tf_seconds = 0
     for tf in timeframes:
         secs = timeframe_to_seconds(tf)
-        if secs > max_tf_seconds:
-            max_tf_seconds = secs
+        max_tf_seconds = max(max_tf_seconds, secs)
 
     startup_candles = config.get("startup_candle_count", 0)
     indicator_periods = config["freqai"]["feature_parameters"]["indicator_periods_candles"]
@@ -97,7 +96,7 @@ def plot_feature_importance(
     """
     Plot Best and worst features by importance for a single sub-train.
     :param model: Any = A model which was `fit` using a common library
-                        such as catboost or lightgbm
+                        such as XGBoost or lightgbm
     :param pair: str = pair e.g. BTC/USD
     :param dk: FreqaiDataKitchen = non-persistent data container for current coin/loop
     :param count_max: int = the amount of features to be loaded per column
@@ -107,18 +106,17 @@ def plot_feature_importance(
     # Extract feature importance from model
     models = {}
     if "FreqaiMultiOutputRegressor" in str(model.__class__):
-        for estimator, label in zip(model.estimators_, dk.label_list):
+        for estimator, label in zip(model.estimators_, dk.label_list, strict=False):
             models[label] = estimator
     else:
         models[dk.label_list[0]] = model
 
-    for label in models:
-        mdl = models[label]
+    for label, mdl in models.items():
         if "catboost.core" in str(mdl.__class__):
+            # CatBoost is no longer actively supported since 2025.12
+            # However users can still use it in their custom models
             feature_importance = mdl.get_feature_importance()
-        elif "lightgbm.sklearn" in str(mdl.__class__):
-            feature_importance = mdl.feature_importances_
-        elif "xgb" in str(mdl.__class__):
+        elif "lightgbm.sklearn" in str(mdl.__class__) or "xgb" in str(mdl.__class__):
             feature_importance = mdl.feature_importances_
         else:
             logger.info("Model type does not support generating feature importances.")
@@ -155,10 +153,8 @@ def plot_feature_importance(
         store_plot_file(fig, f"{dk.model_filename}-{label}.html", dk.data_path)
 
 
-def record_params(config: Dict[str, Any], full_path: Path) -> None:
-    """
-    Records run params in the full path for reproducibility
-    """
+def record_params(config: dict[str, Any], full_path: Path) -> None:
+    """Records run params in the full path for reproducibility"""
     params_record_path = full_path / "run_params.json"
 
     run_params = {

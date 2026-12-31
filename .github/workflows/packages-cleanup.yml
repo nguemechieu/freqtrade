@@ -1,0 +1,57 @@
+name: Cleanup Packages
+
+on:
+  workflow_call:
+    inputs:
+      package_name:
+        description: "Package name to clean up"
+        required: false
+        default: "freqtrade"
+        type: string
+
+  workflow_dispatch:
+    inputs:
+      package_name:
+        description: "Package name to clean up"
+        required: false
+        default: "freqtrade"
+        type: choice
+        options:
+          - "freqtrade"
+          - "freqtrade-devcontainer"
+      dry-run:
+        description: "Only log what would be deleted, without deleting anything"
+        required: true
+        default: true
+        type: boolean
+
+concurrency:
+  # Cleanup must not run in parallel against the same package - independent of the calling workflow or branch.
+  group: packages-cleanup-${{ inputs.package_name }}
+  cancel-in-progress: false
+
+env:
+  PACKAGE_NAME: "freqtrade"
+
+permissions: {}
+
+jobs:
+  deploy-docker:
+    name: "Delete Packages"
+    runs-on: ubuntu-26.04
+    if: github.repository == 'freqtrade/freqtrade'
+    permissions:
+      packages: write # Needed to delete package versions
+
+    steps:
+      # Must be a multi-arch aware action. Platform images of multi-arch tags are untagged,
+      # and would be deleted by actions/delete-package-versions - which breaks the tag.
+      - name: "Delete untagged images"
+        uses: dataaxiom/ghcr-cleanup-action@ac45a8c04b1eb4b27974ca79a0a74f344c93664b # v1.3.0
+        with:
+          package: ${{ inputs.package_name || env.PACKAGE_NAME }}
+          delete-untagged: true
+          # Don't touch images from builds that may still be in progress
+          older-than: 1 day
+          # Only available for manual runs - automatic runs always delete
+          dry-run: ${{ inputs.dry-run || false }}

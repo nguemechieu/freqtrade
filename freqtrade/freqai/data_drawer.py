@@ -5,17 +5,18 @@ import re
 import shutil
 import threading
 import warnings
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any, Dict, Tuple, TypedDict
+from typing import Any, TypedDict
 
+import cloudpickle
 import numpy as np
 import pandas as pd
 import psutil
 import rapidjson
-from joblib.externals import cloudpickle
 from numpy.typing import NDArray
 from pandas import DataFrame
+from pandas.api.types import is_numeric_dtype
 
 from freqtrade.configuration import TimeRange
 from freqtrade.constants import Config
@@ -24,6 +25,7 @@ from freqtrade.enums import CandleType
 from freqtrade.exceptions import OperationalException
 from freqtrade.freqai.data_kitchen import FreqaiDataKitchen
 from freqtrade.strategy.interface import IStrategy
+from freqtrade.util import dt_from_ts
 
 
 logger = logging.getLogger(__name__)
@@ -32,6 +34,8 @@ FEATURE_PIPELINE = "feature_pipeline"
 LABEL_PIPELINE = "label_pipeline"
 TRAINDF = "trained_df"
 METADATA = "metadata"
+
+METADATA_NUMBER_MODE = rapidjson.NM_NATIVE | rapidjson.NM_NAN
 
 
 class pair_info(TypedDict):
@@ -69,14 +73,14 @@ class FreqaiDataDrawer:
         self.config = config
         self.freqai_info = config.get("freqai", {})
         # dictionary holding all pair metadata necessary to load in from disk
-        self.pair_dict: Dict[str, pair_info] = {}
+        self.pair_dict: dict[str, pair_info] = {}
         # dictionary holding all actively inferenced models in memory given a model filename
-        self.model_dictionary: Dict[str, Any] = {}
+        self.model_dictionary: dict[str, Any] = {}
         # all additional metadata that we want to keep in ram
-        self.meta_data_dictionary: Dict[str, Dict[str, Any]] = {}
-        self.model_return_values: Dict[str, DataFrame] = {}
-        self.historic_data: Dict[str, Dict[str, DataFrame]] = {}
-        self.historic_predictions: Dict[str, DataFrame] = {}
+        self.meta_data_dictionary: dict[str, dict[str, Any]] = {}
+        self.model_return_values: dict[str, DataFrame] = {}
+        self.historic_data: dict[str, dict[str, DataFrame]] = {}
+        self.historic_predictions: dict[str, DataFrame] = {}
         self.full_path = full_path
         self.historic_predictions_path = Path(self.full_path / "historic_predictions.pkl")
         self.historic_predictions_bkp_path = Path(
@@ -87,14 +91,14 @@ class FreqaiDataDrawer:
         self.metric_tracker_path = Path(self.full_path / "metric_tracker.json")
         self.load_drawer_from_disk()
         self.load_historic_predictions_from_disk()
-        self.metric_tracker: Dict[str, Dict[str, Dict[str, list]]] = {}
+        self.metric_tracker: dict[str, dict[str, dict[str, list]]] = {}
         self.load_metric_tracker_from_disk()
-        self.training_queue: Dict[str, int] = {}
+        self.training_queue: dict[str, int] = {}
         self.history_lock = threading.Lock()
         self.save_lock = threading.Lock()
         self.pair_dict_lock = threading.Lock()
         self.metric_tracker_lock = threading.Lock()
-        self.old_DBSCAN_eps: Dict[str, float] = {}
+        self.old_DBSCAN_eps: dict[str, float] = {}
         self.empty_pair_dict: pair_info = {
             "model_filename": "",
             "trained_timestamp": 0,
@@ -114,14 +118,12 @@ class FreqaiDataDrawer:
             if metric not in self.metric_tracker[pair]:
                 self.metric_tracker[pair][metric] = {"timestamp": [], "value": []}
 
-            timestamp = int(datetime.now(timezone.utc).timestamp())
+            timestamp = int(datetime.now(UTC).timestamp())
             self.metric_tracker[pair][metric]["value"].append(value)
             self.metric_tracker[pair][metric]["timestamp"].append(timestamp)
 
     def collect_metrics(self, time_spent: float, pair: str):
-        """
-        Add metrics to the metric tracker dictionary
-        """
+        """Add metrics to the metric tracker dictionary"""
         load1, load5, load15 = psutil.getloadavg()
         cpus = psutil.cpu_count()
         self.update_metric_tracker("train_time", time_spent, pair)
@@ -130,14 +132,12 @@ class FreqaiDataDrawer:
         self.update_metric_tracker("cpu_load15min", load15 / cpus, pair)
 
     def load_global_metadata_from_disk(self):
-        """
-        Locate and load a previously saved global metadata in present model folder.
-        """
+        """Locate and load a previously saved global metadata in present model folder."""
         exists = self.global_metadata_path.is_file()
         if exists:
             with self.global_metadata_path.open("r") as fp:
-                metatada_dict = rapidjson.load(fp, number_mode=rapidjson.NM_NATIVE)
-                return metatada_dict
+                metadata_dict = rapidjson.load(fp, number_mode=rapidjson.NM_NATIVE)
+                return metadata_dict
         return {}
 
     def load_drawer_from_disk(self):
@@ -190,15 +190,65 @@ class FreqaiDataDrawer:
                     self.historic_predictions = cloudpickle.load(fp)
                 logger.warning("FreqAI successfully loaded the backup historical predictions file.")
 
+            for pair, pair_df in self.historic_predictions.items():
+                self.historic_predictions[pair] = self._repair_historic_predictions(pair, pair_df)
+
         else:
             logger.info("Could not find existing historic_predictions, starting from scratch")
 
         return exists
 
+    @staticmethod
+    def _ensure_date_pred_dtype(df: DataFrame) -> None:
+        """
+        Normalize the date_pred column to UTC datetimes. Pandas refuses to merge on object
+        dtype dates, or tz-naive against a tz-aware columns, so predictions written by
+        older versions must be converted. Naive dates are assumed to be UTC - which is
+        what freqtrade itself always writes.
+        :param df: DataFrame = frame carrying a date_pred column, converted in place
+        """
+        if df["date_pred"].dtype.kind != "M" or str(df["date_pred"].dt.tz) != "UTC":
+            df["date_pred"] = pd.to_datetime(df["date_pred"], utc=True).dt.as_unit("ms")
+
+    def _repair_historic_predictions(self, pair: str, pair_df: DataFrame) -> DataFrame:
+        """
+        Repair a historic prediction frame restored from disk. Files written by older
+        versions can carry numeric columns as object dtype, dates as object dtype, or
+        duplicated candles - each of which breaks either the merge back into the strategy
+        dataframe or the API serialization further down the line.
+        :param pair: str = pair the predictions belong to, used for logging
+        :param pair_df: DataFrame = historic predictions as restored from disk
+        :return: DataFrame = the repaired predictions
+        """
+        object_cols = [col for col in pair_df.columns if pair_df[col].dtype == "object"]
+        if object_cols:
+            inferred = pair_df[object_cols].infer_objects()
+            numeric_cols = [col for col in object_cols if is_numeric_dtype(inferred[col])]
+            if numeric_cols:
+                logger.info(
+                    f"Converting {len(numeric_cols)} object dtype column(s) in the historic "
+                    f"predictions of {pair} back to numeric dtypes."
+                )
+                pair_df[numeric_cols] = inferred[numeric_cols]
+
+        if "date_pred" not in pair_df.columns:
+            return pair_df
+
+        self._ensure_date_pred_dtype(pair_df)
+        # Predictions written by versions that could duplicate a candle would fail every
+        # merge back into the strategy dataframe.
+        duplicates = pair_df["date_pred"].duplicated(keep="last")
+        if duplicates.any():
+            logger.warning(
+                f"Found {duplicates.sum()} duplicated candle(s) in the historic "
+                f"predictions of {pair} - keeping the most recent prediction each."
+            )
+            pair_df = pair_df[~duplicates].reset_index(drop=True)
+
+        return pair_df
+
     def save_historic_predictions_to_disk(self):
-        """
-        Save historic predictions pickle to disk
-        """
+        """Save historic predictions pickle to disk"""
         with self.historic_predictions_path.open("wb") as fp:
             cloudpickle.dump(self.historic_predictions, fp, protocol=cloudpickle.DEFAULT_PROTOCOL)
 
@@ -206,9 +256,7 @@ class FreqaiDataDrawer:
         shutil.copy(self.historic_predictions_path, self.historic_predictions_bkp_path)
 
     def save_metric_tracker_to_disk(self):
-        """
-        Save metric tracker of all pair metrics collected.
-        """
+        """Save metric tracker of all pair metrics collected."""
         with self.save_lock:
             with self.metric_tracker_path.open("w") as fp:
                 rapidjson.dump(
@@ -219,30 +267,26 @@ class FreqaiDataDrawer:
                 )
 
     def save_drawer_to_disk(self) -> None:
-        """
-        Save data drawer full of all pair model metadata in present model folder.
-        """
+        """Save data drawer full of all pair model metadata in present model folder."""
         with self.save_lock:
             with self.pair_dictionary_path.open("w") as fp:
                 rapidjson.dump(
                     self.pair_dict, fp, default=self.np_encoder, number_mode=rapidjson.NM_NATIVE
                 )
 
-    def save_global_metadata_to_disk(self, metadata: Dict[str, Any]):
-        """
-        Save global metadata json to disk
-        """
+    def save_global_metadata_to_disk(self, metadata: dict[str, Any]):
+        """Save global metadata json to disk"""
         with self.save_lock:
             with self.global_metadata_path.open("w") as fp:
                 rapidjson.dump(
                     metadata, fp, default=self.np_encoder, number_mode=rapidjson.NM_NATIVE
                 )
 
-    def np_encoder(self, object):
-        if isinstance(object, np.generic):
-            return object.item()
+    def np_encoder(self, obj):
+        if isinstance(obj, np.generic):
+            return obj.item()
 
-    def get_pair_dict_info(self, pair: str) -> Tuple[str, int]:
+    def get_pair_dict_info(self, pair: str) -> tuple[str, int]:
         """
         Locate and load existing model metadata from persistent storage. If not located,
         create a new one and append the current pair to it and prepare it for its first
@@ -291,10 +335,12 @@ class FreqaiDataDrawer:
         # historically made during downtime. The newest pred will get appended later in
         # append_model_predictions)
 
-        new_pred["date_pred"] = dataframe["date"]
+        # pred_df is always 0-indexed and corresponds row-for-row (positionally) to dataframe.
+        # Reset dataframe's index to match, to protect from strategies dropping rows.
+        new_pred["date_pred"] = dataframe["date"].reset_index(drop=True)
         # set everything to nan except date_pred
         columns_to_nan = new_pred.columns.difference(["date_pred", "date"])
-        new_pred[columns_to_nan] = None
+        new_pred[columns_to_nan] = np.nan
 
         hist_preds = self.historic_predictions[pair].copy()
 
@@ -302,17 +348,18 @@ class FreqaiDataDrawer:
         new_pred["date_pred"] = pd.to_datetime(new_pred["date_pred"])
         hist_preds["date_pred"] = pd.to_datetime(hist_preds["date_pred"])
 
-        # find the closest common date between new_pred and historic predictions
+        # Find the closest common date between new_pred and historic predictions
         # and cut off the new_pred dataframe at that date
-        common_dates = pd.merge(new_pred, hist_preds, on="date_pred", how="inner")
-        if len(common_dates.index) > 0:
-            new_pred = new_pred.iloc[len(common_dates) :]
-        else:
-            logger.warning(
-                "No common dates found between new predictions and historic "
-                "predictions. You likely left your FreqAI instance offline "
-                f"for more than {len(dataframe.index)} candles."
-            )
+        last_hist_date = hist_preds["date_pred"].max()
+        if not new_pred.empty:
+            if pd.isna(last_hist_date) or last_hist_date < new_pred["date_pred"].iloc[0]:
+                logger.warning(
+                    "No common dates found between new predictions and historic "
+                    "predictions. You likely left your FreqAI instance offline "
+                    f"for more than {len(dataframe.index)} candles."
+                )
+            else:
+                new_pred = new_pred[new_pred["date_pred"] > last_hist_date]
 
         # Pandas warns that its keeping dtypes of non NaN columns...
         # yea we know and we already want that behavior. Ignoring.
@@ -345,13 +392,51 @@ class FreqaiDataDrawer:
         """
 
         len_df = len(strat_df)
-        index = self.historic_predictions[pair].index[-1:]
-        columns = self.historic_predictions[pair].columns
+        hist_preds = self.historic_predictions[pair]
+        columns = hist_preds.columns
+        last_date = hist_preds["date_pred"].iloc[-1] if not hist_preds.empty else pd.NaT
 
-        zeros_df = pd.DataFrame(np.zeros((1, len(columns))), index=index, columns=columns)
-        self.historic_predictions[pair] = pd.concat(
-            [self.historic_predictions[pair], zeros_df], ignore_index=True, axis=0
-        )
+        # Determine which candles are missing from the historic predictions. Usually that is
+        # exactly the current one, but the bot can skip candles (a pairlist pass taking longer
+        # than one candle, a pair returning to the whitelist, ...) and it can hand the same
+        # candle over twice.
+        if pd.isna(last_date):
+            new_dates = strat_df["date"].iloc[-1:]
+        elif last_date == strat_df["date"].iloc[-1]:
+            # Already recorded - the assignments below overwrite that row rather than
+            # appending a second one carrying the same date.
+            new_dates = strat_df["date"].iloc[:0]
+        else:
+            new_dates = strat_df.loc[strat_df["date"] > last_date, "date"]
+            if new_dates.empty:
+                # The strategy dataframe ends before the last stored prediction. Appending
+                # would duplicate a date, overwriting would move one backwards - so keep
+                # the predictions we already have for these candles.
+                logger.warning(
+                    f"Last candle for {pair} ({strat_df['date'].iloc[-1]}) predates the "
+                    f"last stored prediction ({last_date}) - keeping the stored predictions."
+                )
+                self.model_return_values[pair] = hist_preds.tail(len_df).reset_index(drop=True)
+                return
+
+        if not new_dates.empty:
+            # Skipped candles get a zeroed placeholder row each, keeping the historic
+            # predictions aligned with the strategy dataframe.
+            # The last row is filled with the prediction below.
+            if len(new_dates) > 1:
+                # Those zeros are indistinguishable from real predictions of 0 further down the line
+                logger.warning(
+                    f"FreqAI did not predict on {len(new_dates) - 1} candle(s) of {pair} "
+                    f"({new_dates.iloc[0]} - {new_dates.iloc[-2]}), filling them with zeros. "
+                    "The bot was either stopped, or a full iteration took longer than one candle."
+                )
+            zeros_df = pd.DataFrame(np.zeros((len(new_dates), len(columns))), columns=columns)
+            # A numeric 0 placeholder would degrade the date column to object dtype
+            # but we want to keep the date column as datetime type.
+            zeros_df["date_pred"] = new_dates.reset_index(drop=True)
+            self.historic_predictions[pair] = pd.concat(
+                [hist_preds, zeros_df], ignore_index=True, axis=0
+            )
         df = self.historic_predictions[pair]
 
         # model outputs and associated statistics
@@ -359,7 +444,7 @@ class FreqaiDataDrawer:
             label_loc = df.columns.get_loc(label)
             pred_label_loc = predictions.columns.get_loc(label)
             df.iloc[-1, label_loc] = predictions.iloc[-1, pred_label_loc]
-            if df[label].dtype == object:
+            if pd.api.types.is_string_dtype(df[label].dtype):
                 continue
             label_mean_loc = df.columns.get_loc(f"{label}_mean")
             label_std_loc = df.columns.get_loc(f"{label}_std")
@@ -401,17 +486,29 @@ class FreqaiDataDrawer:
         """
         Attach the return values to the strat dataframe
         :param dataframe: DataFrame = strategy dataframe
-        :return: DataFrame = strat dataframe with return values attached
+        :return: DataFrame = strategy dataframe with return values attached
         """
         df = self.model_return_values[pair]
         to_keep = [col for col in dataframe.columns if not col.startswith("&")]
-        dataframe = pd.concat([dataframe[to_keep], df], axis=1)
-        return dataframe
+        # Fallback - dates are normally converted when restoring from disk, but guard
+        # here as well since the merge below depends on it.
+        self._ensure_date_pred_dtype(df)
+        # Merge on the candle date (not on the index) to ensure alignment in case of bad
+        # strategy handling like dropping candles or reindexing.
+        dataframe_new = pd.merge(
+            dataframe[to_keep], df, how="left", left_on="date", right_on="date_pred", validate="m:1"
+        )
+        unmatched = int(dataframe_new["date_pred"].isna().sum())
+        if unmatched:
+            logger.warning(
+                f"{unmatched} candle(s) could not be matched to historic predictions for "
+                f"{pair} - their return values are set to NaN. This can happen after "
+                "extended downtime, or if the strategy modified the dates of the dataframe."
+            )
+        return dataframe_new
 
     def return_null_values_to_strategy(self, dataframe: DataFrame, dk: FreqaiDataKitchen) -> None:
-        """
-        Build 0 filled dataframe to return to strategy
-        """
+        """Build 0 filled dataframe to return to strategy"""
 
         dk.find_features(dataframe)
         dk.find_labels(dataframe)
@@ -444,12 +541,12 @@ class FreqaiDataDrawer:
 
         model_folders = [x for x in self.full_path.iterdir() if x.is_dir()]
 
-        pattern = re.compile(r"sub-train-(\w+)_(\d{10})")
+        pattern = re.compile(r"^sub-train-(.+)_(\d{10})$")
 
-        delete_dict: Dict[str, Any] = {}
+        delete_dict: dict[str, Any] = {}
 
-        for dir in model_folders:
-            result = pattern.match(str(dir.name))
+        for directory in model_folders:
+            result = pattern.match(str(directory.name))
             if result is None:
                 continue
             coin = result.group(1)
@@ -458,10 +555,10 @@ class FreqaiDataDrawer:
             if coin not in delete_dict:
                 delete_dict[coin] = {}
                 delete_dict[coin]["num_folders"] = 1
-                delete_dict[coin]["timestamps"] = {int(timestamp): dir}
+                delete_dict[coin]["timestamps"] = {int(timestamp): directory}
             else:
                 delete_dict[coin]["num_folders"] += 1
-                delete_dict[coin]["timestamps"][int(timestamp)] = dir
+                delete_dict[coin]["timestamps"][int(timestamp)] = directory
 
         for coin in delete_dict:
             if delete_dict[coin]["num_folders"] > num_keep:
@@ -469,13 +566,11 @@ class FreqaiDataDrawer:
                     sorted(delete_dict[coin]["timestamps"].items())
                 )
                 num_delete = len(sorted_dict) - num_keep
-                deleted = 0
-                for k, v in sorted_dict.items():
+                for deleted, v in enumerate(sorted_dict.values()):
                     if deleted >= num_delete:
                         break
                     logger.info(f"Freqai purging old model file {v}")
                     shutil.rmtree(v)
-                    deleted += 1
 
     def save_metadata(self, dk: FreqaiDataKitchen) -> None:
         """
@@ -491,13 +586,11 @@ class FreqaiDataDrawer:
 
         dk.data["data_path"] = str(dk.data_path)
         dk.data["model_filename"] = str(dk.model_filename)
-        dk.data["training_features_list"] = list(dk.data_dictionary["train_features"].columns)
+        dk.data["training_features_list"] = dk.training_features_list
         dk.data["label_list"] = dk.label_list
 
         with (save_path / f"{dk.model_filename}_{METADATA}.json").open("w") as fp:
-            rapidjson.dump(dk.data, fp, default=self.np_encoder, number_mode=rapidjson.NM_NATIVE)
-
-        return
+            rapidjson.dump(dk.data, fp, default=self.np_encoder, number_mode=METADATA_NUMBER_MODE)
 
     def save_data(self, model: Any, coin: str, dk: FreqaiDataKitchen) -> None:
         """
@@ -526,7 +619,7 @@ class FreqaiDataDrawer:
         dk.data["label_list"] = dk.label_list
         # store the metadata
         with (save_path / f"{dk.model_filename}_{METADATA}.json").open("w") as fp:
-            rapidjson.dump(dk.data, fp, default=self.np_encoder, number_mode=rapidjson.NM_NATIVE)
+            rapidjson.dump(dk.data, fp, default=self.np_encoder, number_mode=METADATA_NUMBER_MODE)
 
         # save the pipelines to pickle files
         with (save_path / f"{dk.model_filename}_{FEATURE_PIPELINE}.pkl").open("wb") as fp:
@@ -555,19 +648,17 @@ class FreqaiDataDrawer:
         self.meta_data_dictionary[coin][LABEL_PIPELINE] = dk.label_pipeline
         self.save_drawer_to_disk()
 
-        return
-
     def load_metadata(self, dk: FreqaiDataKitchen) -> None:
         """
         Load only metadata into datakitchen to increase performance during
         presaved backtesting (prediction file loading).
         """
         with (dk.data_path / f"{dk.model_filename}_{METADATA}.json").open("r") as fp:
-            dk.data = rapidjson.load(fp, number_mode=rapidjson.NM_NATIVE)
+            dk.data = rapidjson.load(fp, number_mode=METADATA_NUMBER_MODE)
             dk.training_features_list = dk.data["training_features_list"]
             dk.label_list = dk.data["label_list"]
 
-    def load_data(self, coin: str, dk: FreqaiDataKitchen) -> Any:  # noqa: C901
+    def load_data(self, coin: str, dk: FreqaiDataKitchen) -> Any:
         """
         loads all data required to make a prediction on a sub-train time range
         :returns:
@@ -587,7 +678,7 @@ class FreqaiDataDrawer:
             dk.label_pipeline = self.meta_data_dictionary[coin][LABEL_PIPELINE]
         else:
             with (dk.data_path / f"{dk.model_filename}_{METADATA}.json").open("r") as fp:
-                dk.data = rapidjson.load(fp, number_mode=rapidjson.NM_NATIVE)
+                dk.data = rapidjson.load(fp, number_mode=METADATA_NUMBER_MODE)
 
             with (dk.data_path / f"{dk.model_filename}_{FEATURE_PIPELINE}.pkl").open("rb") as fp:
                 dk.feature_pipeline = cloudpickle.load(fp)
@@ -612,9 +703,13 @@ class FreqaiDataDrawer:
         elif self.model_type == "pytorch":
             import torch
 
-            zip = torch.load(dk.data_path / f"{dk.model_filename}_model.zip")
-            model = zip["pytrainer"]
-            model = model.load_from_checkpoint(zip)
+            zipfile = torch.load(
+                dk.data_path / f"{dk.model_filename}_model.zip",
+                weights_only=False,
+            )
+            # weights_only is necessary due to pytrainer being a serialized python object.
+            _trainer = zipfile["pytrainer"]
+            model = _trainer.load_from_checkpoint(zipfile)
 
         if not model:
             raise OperationalException(
@@ -704,7 +799,7 @@ class FreqaiDataDrawer:
 
     def get_base_and_corr_dataframes(
         self, timerange: TimeRange, pair: str, dk: FreqaiDataKitchen
-    ) -> Tuple[Dict[Any, Any], Dict[Any, Any]]:
+    ) -> tuple[dict[Any, Any], dict[Any, Any]]:
         """
         Searches through our historic_data in memory and returns the dataframes relevant
         to the present pair.
@@ -713,8 +808,8 @@ class FreqaiDataDrawer:
         :param metadata: dict = strategy furnished pair metadata
         """
         with self.history_lock:
-            corr_dataframes: Dict[Any, Any] = {}
-            base_dataframes: Dict[Any, Any] = {}
+            corr_dataframes: dict[Any, Any] = {}
+            base_dataframes: dict[Any, Any] = {}
             historic_data = self.historic_data
             pairs = self.freqai_info["feature_parameters"].get("include_corr_pairlist", [])
 
@@ -753,7 +848,7 @@ class FreqaiDataDrawer:
             all_pairs_end_dates.append(pair_historic_data.date_pred.max())
 
         global_metadata = self.load_global_metadata_from_disk()
-        start_date = datetime.fromtimestamp(int(global_metadata["start_dry_live_date"]))
+        start_date = dt_from_ts(int(global_metadata["start_dry_live_date"]))
         end_date = max(all_pairs_end_dates)
         # add 1 day to string timerange to ensure BT module will load all dataframe data
         end_date = end_date + timedelta(days=1)

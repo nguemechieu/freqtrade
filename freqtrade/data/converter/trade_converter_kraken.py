@@ -21,9 +21,7 @@ KRAKEN_CSV_TRADE_COLUMNS = ["timestamp", "price", "amount"]
 
 
 def import_kraken_trades_from_csv(config: Config, convert_to: str):
-    """
-    Import kraken trades from csv
-    """
+    """Import kraken trades from csv"""
     if config["exchange"]["name"] != "kraken":
         raise OperationalException("This function is only for the kraken exchange.")
 
@@ -68,6 +66,10 @@ def import_kraken_trades_from_csv(config: Config, convert_to: str):
 
         trades = pd.concat(dfs, ignore_index=True)
         del dfs
+
+        # drop any row not having a number in the column timestamp
+        timestamp_numeric = pd.to_numeric(trades["timestamp"], errors="coerce")
+        trades = trades[timestamp_numeric.notna()]
 
         trades.loc[:, "timestamp"] = trades["timestamp"] * 1e3
         trades.loc[:, "cost"] = trades["price"] * trades["amount"]

@@ -3,7 +3,7 @@ from sklearn.base import is_classifier
 from sklearn.multioutput import MultiOutputClassifier, _fit_estimator
 from sklearn.utils.multiclass import check_classification_targets
 from sklearn.utils.parallel import Parallel, delayed
-from sklearn.utils.validation import has_fit_parameter
+from sklearn.utils.validation import has_fit_parameter, validate_data
 
 from freqtrade.exceptions import OperationalException
 
@@ -36,15 +36,14 @@ class FreqaiMultiOutputClassifier(MultiOutputClassifier):
         if not hasattr(self.estimator, "fit"):
             raise ValueError("The base estimator should implement a fit method")
 
-        y = self._validate_data(X="no_validation", y=y, multi_output=True)
+        y = validate_data(self, X="no_validation", y=y, multi_output=True)
 
         if is_classifier(self):
             check_classification_targets(y)
 
         if y.ndim == 1:
             raise ValueError(
-                "y must have at least two dimensions for "
-                "multi-output regression but has only one."
+                "y must have at least two dimensions for multi-output regression but has only one."
             )
 
         if sample_weight is not None and not has_fit_parameter(self.estimator, "sample_weight"):
@@ -74,15 +73,11 @@ class FreqaiMultiOutputClassifier(MultiOutputClassifier):
         return self
 
     def predict_proba(self, X):
-        """
-        Get predict_proba and stack arrays horizontally
-        """
+        """Get predict_proba and stack arrays horizontally"""
         results = np.hstack(super().predict_proba(X))
         return np.squeeze(results)
 
     def predict(self, X):
-        """
-        Get predict and squeeze into 2D array
-        """
+        """Get predict and squeeze into 2D array"""
         results = super().predict(X)
         return np.squeeze(results)

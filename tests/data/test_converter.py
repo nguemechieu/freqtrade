@@ -12,8 +12,10 @@ from freqtrade.data.converter import (
     convert_ohlcv_format,
     convert_trades_format,
     convert_trades_to_ohlcv,
+    count_total_order_book,
     ohlcv_fill_up_missing_data,
     ohlcv_to_dataframe,
+    order_book_to_dataframe,
     reduce_dataframe_footprint,
     trades_df_remove_duplicates,
     trades_dict_to_list,
@@ -28,7 +30,7 @@ from freqtrade.data.history import (
 )
 from freqtrade.data.history.datahandlers import IDataHandler
 from freqtrade.enums import CandleType
-from freqtrade.exchange import timeframe_to_minutes, timeframe_to_seconds
+from freqtrade.exchange import timeframe_to_minutes, timeframe_to_prev_date, timeframe_to_seconds
 from tests.conftest import generate_test_data, generate_trades_history, log_has, log_has_re
 from tests.data.test_history import _clean_test_file
 
@@ -49,7 +51,7 @@ def test_ohlcv_to_dataframe(ohlcv_history_list, caplog):
 
 def test_trades_to_ohlcv(trades_history_df, caplog):
     caplog.set_level(logging.DEBUG)
-    with pytest.raises(ValueError, match="Trade-list empty."):
+    with pytest.raises(ValueError, match=r"Trade-list empty\."):
         trades_to_ohlcv(pd.DataFrame(columns=trades_history_df.columns), "1m")
 
     df = trades_to_ohlcv(trades_history_df, "1m")
@@ -90,8 +92,8 @@ def test_trades_to_ohlcv(trades_history_df, caplog):
         ("8h", 20_000, 5, 15, "2020-01-01 00:00:00", "2020-01-05 16:00:00", None),
         ("12h", 20_000, 5, 10, "2020-01-01 00:00:00", "2020-01-05 12:00:00", None),
         ("1d", 20_000, 5, 5, "2020-01-01 00:00:00", "2020-01-05 00:00:00", "Sunday"),
-        ("7d", 20_000, 37, 6, "2020-01-06 00:00:00", "2020-02-10 00:00:00", "Monday"),
-        ("1w", 20_000, 37, 6, "2020-01-06 00:00:00", "2020-02-10 00:00:00", "Monday"),
+        ("7d", 20_000, 37, 6, "2019-12-30 00:00:00", "2020-02-03 00:00:00", "Monday"),
+        ("1w", 20_000, 37, 6, "2019-12-30 00:00:00", "2020-02-03 00:00:00", "Monday"),
         ("1M", 20_000, 74, 3, "2020-01-01 00:00:00", "2020-03-01 00:00:00", None),
         ("3M", 20_000, 100, 2, "2020-01-01 00:00:00", "2020-04-01 00:00:00", None),
         ("1y", 20_000, 1000, 3, "2020-01-01 00:00:00", "2022-01-01 00:00:00", None),
@@ -109,6 +111,34 @@ def test_trades_to_ohlcv_multi(timeframe, rows, days, candles, start, end, weekd
         assert df.iloc[-1, :]["date"].day_name() == weekday
 
 
+def test_trades_to_ohlcv_weekly_candle_open():
+    # Weekly candles must be labeled with their open date (Monday), like all other candles.
+    trades = pd.DataFrame(
+        {
+            "date": pd.to_datetime(
+                [
+                    "2024-01-02 10:00",  # Tuesday
+                    "2024-01-07 23:00",  # Sunday
+                    "2024-01-08 00:00",  # Monday - opens the next candle
+                    "2024-01-10 12:00",  # Wednesday
+                ],
+                utc=True,
+            ),
+            "price": [100.0, 110.0, 200.0, 210.0],
+            "amount": [1.0, 1.0, 1.0, 1.0],
+        }
+    )
+    df = trades_to_ohlcv(trades, "1w")
+    assert df["date"].tolist() == [
+        pd.Timestamp("2024-01-01 00:00:00+0000"),
+        pd.Timestamp("2024-01-08 00:00:00+0000"),
+    ]
+    assert df["date"].iloc[0] == timeframe_to_prev_date("1w", trades["date"].iloc[0])
+    assert df["open"].tolist() == [100.0, 200.0]
+    assert df["close"].tolist() == [110.0, 210.0]
+    assert df["volume"].tolist() == [2.0, 2.0]
+
+
 def test_ohlcv_fill_up_missing_data(testdatadir, caplog):
     data = load_pair_history(
         datadir=testdatadir, timeframe="1m", pair="UNITTEST/BTC", fill_up_missing=False
@@ -120,8 +150,7 @@ def test_ohlcv_fill_up_missing_data(testdatadir, caplog):
     assert (data.columns == data2.columns).all()
 
     assert log_has_re(
-        f"Missing data fillup for UNITTEST/BTC, 1m: before: "
-        f"{len(data)} - after: {len(data2)}.*",
+        f"Missing data fillup for UNITTEST/BTC, 1m: before: {len(data)} - after: {len(data2)}.*",
         caplog,
     )
 
@@ -207,10 +236,11 @@ def test_ohlcv_to_dataframe_multi(timeframe):
 
     data1 = data.copy()
     if timeframe in ("1M", "3M", "1y"):
-        data1.loc[:, "date"] = data1.loc[:, "date"] + pd.to_timedelta("1w")
+        data1.loc[:, "date"] = data1.loc[:, "date"] + pd.to_timedelta("1W")
     else:
         # Shift by half a timeframe
-        data1.loc[:, "date"] = data1.loc[:, "date"] + (pd.to_timedelta(timeframe) / 2)
+        timeframe_f = timeframe.upper() if timeframe.endswith(("d", "w")) else timeframe
+        data1.loc[:, "date"] = data1.loc[:, "date"] + (pd.to_timedelta(timeframe_f) / 2)
     df2 = ohlcv_to_dataframe(data1, timeframe, "UNITTEST/USDT")
 
     assert len(df2) == len(data) - 1
@@ -458,6 +488,11 @@ def test_convert_trades_format(default_conf, testdatadir, tmp_path):
         (["XRP_ETH-5m", "XRP_ETH-1m"], CandleType.SPOT),
         (["UNITTEST_USDT_USDT-1h-mark", "XRP_USDT_USDT-1h-mark"], CandleType.MARK),
         (["XRP_USDT_USDT-1h-futures"], CandleType.FUTURES),
+        # Legacy 6-column and current 2-column funding rate files convert alike
+        (
+            ["XRP_USDT_USDT-1h-funding_rate", "UNITTEST_USDT_USDT-1h-funding_rate"],
+            CandleType.FUNDING_RATE,
+        ),
     ],
 )
 def test_convert_ohlcv_format(default_conf, testdatadir, tmp_path, file_base, candletype):
@@ -589,3 +624,101 @@ def test_convert_trades_to_ohlcv(testdatadir, tmp_path, caplog):
         candle_type=CandleType.SPOT,
     )
     assert log_has(msg, caplog)
+
+
+def test_count_total_order_book():
+    bids = [
+        [100.0, 5.0],
+        [99.5, 3.0],
+        [99.0, 2.0],
+    ]
+    asks = [
+        [100.5, 4.0],
+        [101.0, 6.0],
+        [101.5, 1.0],
+    ]
+
+    total_bids, total_asks = count_total_order_book(bids, asks)
+
+    assert isinstance(total_bids, float)
+    assert isinstance(total_asks, float)
+
+    assert total_bids == 10.0
+    assert total_asks == 11.0
+
+    result = order_book_to_dataframe(bids, asks)
+
+    assert isinstance(result, pd.DataFrame)
+
+    expected_columns = ["b_sum", "b_size", "bids", "asks", "a_size", "a_sum"]
+    assert result.columns.tolist() == expected_columns
+
+    assert len(result) == max(len(bids), len(asks))
+
+    assert result["bids"].tolist() == [100.0, 99.5, 99.0]
+    assert result["b_size"].tolist() == [5.0, 3.0, 2.0]
+    assert result["b_sum"].tolist() == [5.0, 8.0, 10.0]
+
+    assert result["asks"].tolist() == [100.5, 101.0, 101.5]
+    assert result["a_size"].tolist() == [4.0, 6.0, 1.0]
+    assert result["a_sum"].tolist() == [4.0, 10.0, 11.0]
+
+
+def test_count_total_order_book_empty():
+    bids = []
+    asks = []
+
+    total_bids, total_asks = count_total_order_book(bids, asks)
+
+    assert isinstance(total_bids, float)
+    assert isinstance(total_asks, float)
+
+    assert total_bids == 0.0
+    assert total_asks == 0.0
+
+    result = order_book_to_dataframe(bids, asks)
+
+    assert isinstance(result, pd.DataFrame)
+
+    expected_columns = ["b_sum", "b_size", "bids", "asks", "a_size", "a_sum"]
+    assert result.columns.tolist() == expected_columns
+    # Empty input should result in empty dataframe
+    assert len(result) == 0
+
+
+def test_order_book_to_dataframe_unequal_lengths():
+    bids = [
+        [100.0, 5.0],
+        [99.5, 3.0],
+        [99.0, 2.0],
+        [98.5, 1.0],
+    ]
+    asks = [
+        [100.5, 4.0],
+        [101.0, 6.0],
+    ]
+
+    total_bids, total_asks = count_total_order_book(bids, asks)
+
+    assert isinstance(total_bids, float)
+    assert isinstance(total_asks, float)
+
+    assert total_bids == 11.0
+    assert total_asks == 10.0
+
+    result = order_book_to_dataframe(bids, asks)
+
+    assert len(result) == max(len(bids), len(asks))
+    assert len(result) == 4
+
+    assert result["bids"].tolist() == [100.0, 99.5, 99.0, 98.5]
+    assert result["b_size"].tolist() == [5.0, 3.0, 2.0, 1.0]
+    assert result["b_sum"].tolist() == [5.0, 8.0, 10.0, 11.0]
+
+    assert result["asks"].tolist()[:2] == [100.5, 101.0]
+    # NA for missing asks
+    assert pd.isna(result["asks"].iloc[2])
+    assert pd.isna(result["asks"].iloc[3])
+
+    assert result["a_size"].tolist()[:2] == [4.0, 6.0]
+    assert result["a_sum"].tolist()[:2] == [4.0, 10.0]
