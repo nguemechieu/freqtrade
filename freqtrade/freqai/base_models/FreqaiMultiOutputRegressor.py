@@ -1,6 +1,8 @@
-from sklearn.multioutput import MultiOutputRegressor, _fit_estimator
+from sklearn.multioutput import MultiOutputRegressor
 from sklearn.utils.parallel import Parallel, delayed
 from sklearn.utils.validation import has_fit_parameter, validate_data
+
+from freqtrade.freqai.base_models.multioutput_fit import fit_estimator_with_cleanup
 
 
 class FreqaiMultiOutputRegressor(MultiOutputRegressor):
@@ -37,10 +39,12 @@ class FreqaiMultiOutputRegressor(MultiOutputRegressor):
             raise ValueError("Underlying estimator does not support sample weights.")
 
         if not fit_params:
-            fit_params = [None] * y.shape[1]
+            fit_params = [{} for _ in range(y.shape[1])]
 
         self.estimators_ = Parallel(n_jobs=self.n_jobs)(
-            delayed(_fit_estimator)(self.estimator, X, y[:, i], sample_weight, **fit_params[i])
+            delayed(fit_estimator_with_cleanup)(
+                self.estimator, X, y[:, i], sample_weight, **fit_params[i]
+            )
             for i in range(y.shape[1])
         )
 

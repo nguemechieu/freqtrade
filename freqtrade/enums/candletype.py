@@ -15,11 +15,17 @@ class CandleType(StrEnum):
     OPEN_INTEREST = "open_interest"
     # BORROW_RATE = "borrow_rate"  # * unimplemented
 
+    def __str__(self) -> str:
+        # Preserve the historical on-disk and display spelling.
+        return self.name.lower()
+
     @staticmethod
     def from_string(value: str) -> "CandleType":
         if not value:
             # Default to spot
             return CandleType.SPOT
+        if value == "premiumindex":
+            return CandleType.PREMIUMINDEX
         return CandleType(value)
 
     @staticmethod

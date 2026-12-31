@@ -16,4 +16,12 @@ except ModuleNotFoundError:
     TBCallback = BaseTensorBoardCallback  # type: ignore
     LightGBMCallback = None  # type: ignore
 
-__all__ = ("TBLogger", "TBCallback", "LightGBMCallback")
+__all__ = ("TBLogger", "TBCallback", "LightGBMCallback", "close_lightgbm_callbacks")
+
+
+def close_lightgbm_callbacks(callbacks) -> None:
+    """Release only FreqAI LightGBM writers, including during failed or early-stopped fits."""
+    if LightGBMCallback is not None:
+        for callback in callbacks:
+            if isinstance(callback, LightGBMCallback):
+                callback.close()

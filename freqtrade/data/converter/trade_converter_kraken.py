@@ -1,6 +1,7 @@
 import logging
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 
 from freqtrade.constants import DATETIME_PRINT_FORMAT, DEFAULT_TRADES_COLUMNS, Config
@@ -67,12 +68,17 @@ def import_kraken_trades_from_csv(config: Config, convert_to: str):
         trades = pd.concat(dfs, ignore_index=True)
         del dfs
 
-        # drop any row not having a number in the column timestamp
-        timestamp_numeric = pd.to_numeric(trades["timestamp"], errors="coerce")
-        trades = trades[timestamp_numeric.notna()]
+        # CSV headers, corrupt rows and mixed string/numeric input must not enter arithmetic.
+        for col in KRAKEN_CSV_TRADE_COLUMNS:
+            trades[col] = pd.to_numeric(trades[col], errors="coerce")
+        valid = np.isfinite(trades[KRAKEN_CSV_TRADE_COLUMNS]).all(axis=1)
+        trades = trades.loc[valid].copy()
+        if trades.empty:
+            logger.info(f"No valid trade data found for pair {pair}")
+            continue
 
-        trades.loc[:, "timestamp"] = trades["timestamp"] * 1e3
-        trades.loc[:, "cost"] = trades["price"] * trades["amount"]
+        trades["timestamp"] = trades["timestamp"] * 1e3
+        trades["cost"] = trades["price"] * trades["amount"]
         for col in DEFAULT_TRADES_COLUMNS:
             if col not in trades.columns:
                 trades.loc[:, col] = ""
