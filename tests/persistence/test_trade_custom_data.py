@@ -57,9 +57,145 @@ def test_trade_custom_data(fee, use_db):
         enable_database_use()
 
 
+@pytest.mark.usefixtures("init_persistence")
+@pytest.mark.parametrize("use_db", [True, False], ids=["database", "memory"])
+@pytest.mark.parametrize(
+    "initial_value",
+    [
+        pytest.param(1, id="from-int"),
+        pytest.param(1.0, id="from-float"),
+        pytest.param("initial", id="from-str"),
+        pytest.param(True, id="from-bool"),
+        pytest.param([1, "initial"], id="from-list"),
+        pytest.param({"initial": 1}, id="from-dict"),
+        pytest.param(None, id="from-none"),
+    ],
+)
+@pytest.mark.parametrize(
+    "updated_value",
+    [
+        pytest.param(2, id="to-int"),
+        pytest.param(3.1456, id="to-float"),
+        pytest.param("updated", id="to-str"),
+        pytest.param(False, id="to-bool"),
+        pytest.param([3.1456, {"updated": False}], id="to-list"),
+        pytest.param({"updated": [3.1456, False, None]}, id="to-dict"),
+        pytest.param(None, id="to-none"),
+    ],
+)
+def test_trade_custom_data_update_type(fee, use_db, initial_value, updated_value):
+    if not use_db:
+        disable_database_use("5m")
+
+    try:
+        Trade.reset_trades()
+        CustomDataWrapper.reset_custom_data()
+        create_mock_trades_usdt(fee, use_db=use_db)
+
+        trade = Trade.get_trades_proxy()[0]
+        if not use_db:
+            trade.id = 1
+
+        for value in (initial_value, updated_value):
+            trade.set_custom_data("test_value", value)
+            result = trade.get_custom_data("test_value")
+            assert result == value
+            # Require an exact type match: bool subclasses int, so isinstance(True, int)
+            # would incorrectly accept a boolean when an integer is expected.
+            # We must make sure the type really changed to the expected type.
+            assert type(result) is type(value)
+
+            entry = trade.get_custom_data_entry("test_value")
+            assert entry is not None
+            assert entry.cd_type == type(value).__name__
+            assert len(trade.get_all_custom_data()) == 1
+    finally:
+        if not use_db:
+            CustomDataWrapper.reset_custom_data()
+            Trade.reset_trades()
+            enable_database_use()
+
+
+@pytest.mark.usefixtures("init_persistence")
+@pytest.mark.parametrize("use_db", [True, False])
+def test_trade_custom_data_delete(fee, use_db):
+    if not use_db:
+        disable_database_use("5m")
+    Trade.reset_trades()
+    CustomDataWrapper.reset_custom_data()
+
+    create_mock_trades_usdt(fee, use_db=use_db)
+
+    trade1 = Trade.get_trades_proxy()[0]
+    if not use_db:
+        trade1.id = 1
+
+    trade1.set_custom_data("test_str", "test_value")
+    trade1.set_custom_data("test_int", 1)
+    assert len(trade1.get_all_custom_data()) == 2
+
+    # Key is matched case-insensitive - like get/set_custom_data.
+    trade1.delete_custom_data("TEST_INT")
+    assert trade1.get_custom_data("test_int") is None
+    assert trade1.get_custom_data("test_str") == "test_value"
+    assert len(trade1.get_all_custom_data()) == 1
+
+    # Unknown key is a no-op.
+    trade1.delete_custom_data("test_unknown")
+    assert len(trade1.get_all_custom_data()) == 1
+
+    # The key can be set again after deletion.
+    trade1.set_custom_data("test_int", 2)
+    assert trade1.get_custom_data("test_int") == 2
+
+    # Without key, all custom data of this trade is deleted.
+    trade1.delete_custom_data()
+    assert trade1.get_all_custom_data() == []
+
+    if not use_db:
+        enable_database_use()
+
+
+@pytest.mark.usefixtures("init_persistence")
+@pytest.mark.parametrize("use_db", [True, False])
+def test_trade_custom_data_no_wildcards(fee, use_db):
+    if not use_db:
+        disable_database_use("5m")
+    Trade.reset_trades()
+    CustomDataWrapper.reset_custom_data()
+
+    create_mock_trades_usdt(fee, use_db=use_db)
+
+    trade1 = Trade.get_trades_proxy()[0]
+    if not use_db:
+        trade1.id = 1
+
+    # "_" and "%" are LIKE wildcards - keys must still match literally.
+    trade1.set_custom_data("gridXcount", 1)
+    trade1.set_custom_data("grid_count", 2)
+    trade1.set_custom_data("grid%", 3)
+    assert len(trade1.get_all_custom_data()) == 3
+    assert trade1.get_custom_data("gridXcount") == 1
+    assert trade1.get_custom_data("grid_count") == 2
+    assert trade1.get_custom_data("GRID_COUNT") == 2
+    assert trade1.get_custom_data("grid%") == 3
+    assert trade1.get_custom_data("grid_") is None
+
+    trade1.delete_custom_data("grid_count")
+    assert trade1.get_custom_data("gridXcount") == 1
+    assert trade1.get_custom_data("grid_count") is None
+    trade1.delete_custom_data("grid%")
+    assert trade1.get_custom_data("gridXcount") == 1
+    assert len(trade1.get_all_custom_data()) == 1
+
+    if not use_db:
+        enable_database_use()
+
+
 def test_trade_custom_data_strategy_compat(mocker, default_conf_usdt, fee):
     mocker.patch(f"{EXMS}.get_rate", return_value=0.50)
     mocker.patch("freqtrade.freqtradebot.FreqtradeBot.get_real_amount", return_value=None)
+    mocker.patch("freqtrade.freqtradebot.FreqtradeBot.handle_cancel_exit", return_value=True)
     default_conf_usdt["minimal_roi"] = {"0": 100}
 
     freqtrade = get_patched_freqtradebot(mocker, default_conf_usdt)
@@ -85,8 +221,9 @@ def test_trade_custom_data_strategy_compat(mocker, default_conf_usdt, fee):
     trade_after = Trade.get_trades_proxy(pair="ADA/USDT")[0]
     assert trade_after.get_custom_data("test_str") == "test_value"
     assert trade_after.get_custom_data("test_int") == 1
-    # 2 open pairs eligible for exit
-    assert ff_spy.call_count == 2
+    # 2 trades filled entry, with open exit order
+    # 1 trade with filled entry order
+    assert ff_spy.call_count == 3
 
     assert trade_after.exit_reason == "test_value_1"
 

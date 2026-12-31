@@ -1,82 +1,53 @@
-"""
-Volatility pairlist filter
-"""
+"""Volatility pairlist filter"""
 
 import logging
 import sys
-from datetime import timedelta
-from typing import Any, Dict, List, Optional
 
 import numpy as np
-from cachetools import TTLCache
 from pandas import DataFrame
 
-from freqtrade.constants import Config, ListPairsWithTimeframes
+from freqtrade.constants import ListPairsWithTimeframes
 from freqtrade.exceptions import OperationalException
-from freqtrade.exchange.types import Tickers
+from freqtrade.exchange.exchange_types import Tickers
 from freqtrade.misc import plural
-from freqtrade.plugins.pairlist.IPairList import IPairList, PairlistParameter
-from freqtrade.util import dt_floor_day, dt_now, dt_ts
+from freqtrade.plugins.pairlist.IPairList import IPairList, PairlistParameter, SupportsBacktesting
+from freqtrade.util import FtTTLCache
 
 
 logger = logging.getLogger(__name__)
 
 
 class VolatilityFilter(IPairList):
-    """
-    Filters pairs by volatility
-    """
+    """Filters pairs by volatility"""
 
-    def __init__(
-        self,
-        exchange,
-        pairlistmanager,
-        config: Config,
-        pairlistconfig: Dict[str, Any],
-        pairlist_pos: int,
-    ) -> None:
-        super().__init__(exchange, pairlistmanager, config, pairlistconfig, pairlist_pos)
+    supports_backtesting = SupportsBacktesting.NO
 
-        self._days = pairlistconfig.get("lookback_days", 10)
-        self._min_volatility = pairlistconfig.get("min_volatility", 0)
-        self._max_volatility = pairlistconfig.get("max_volatility", sys.maxsize)
-        self._refresh_period = pairlistconfig.get("refresh_period", 1440)
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+
+        self._min_volatility = self._pairlistconfig.get("min_volatility", 0)
+        self._max_volatility = self._pairlistconfig.get("max_volatility", sys.maxsize)
+        self._refresh_period = self._pairlistconfig.get("refresh_period", 1440)
         self._def_candletype = self._config["candle_type_def"]
-        self._sort_direction: Optional[str] = pairlistconfig.get("sort_direction", None)
+        self._sort_direction: str | None = self._pairlistconfig.get("sort_direction", None)
 
-        self._pair_cache: TTLCache = TTLCache(maxsize=1000, ttl=self._refresh_period)
+        self._pair_cache: FtTTLCache = FtTTLCache(maxsize=1000, ttl=self._refresh_period)
 
-        candle_limit = exchange.ohlcv_candle_limit("1d", self._config["candle_type_def"])
-        if self._days < 1:
-            raise OperationalException("VolatilityFilter requires lookback_days to be >= 1")
-        if self._days > candle_limit:
-            raise OperationalException(
-                "VolatilityFilter requires lookback_days to not "
-                f"exceed exchange max request size ({candle_limit})"
-            )
+        self._init_lookback_config(required=True, deprecated_fallback=10)
+
         if self._sort_direction not in [None, "asc", "desc"]:
             raise OperationalException(
-                "VolatilityFilter requires sort_direction to be "
+                f"{self.name} requires sort_direction to be "
                 "either None (undefined), 'asc' or 'desc'"
             )
 
-    @property
-    def needstickers(self) -> bool:
-        """
-        Boolean property defining if tickers are necessary.
-        If no Pairlist requires tickers, an empty List is passed
-        as tickers argument to filter_pairlist
-        """
-        return False
-
     def short_desc(self) -> str:
-        """
-        Short whitelist method description - used for startup-messages
-        """
+        """Short whitelist method description - used for startup-messages"""
         return (
             f"{self.name} - Filtering pairs with volatility range "
-            f"{self._min_volatility}-{self._max_volatility} "
-            f" the last {self._days} {plural(self._days, 'day')}."
+            f"{self._min_volatility}-{self._max_volatility} over the "
+            f"last {self._lookback_period} x {self._lookback_timeframe} "
+            f"{plural(self._lookback_period, 'candle')}."
         )
 
     @staticmethod
@@ -84,14 +55,8 @@ class VolatilityFilter(IPairList):
         return "Filter pairs by their recent volatility."
 
     @staticmethod
-    def available_parameters() -> Dict[str, PairlistParameter]:
+    def available_parameters() -> dict[str, PairlistParameter]:
         return {
-            "lookback_days": {
-                "type": "number",
-                "default": 10,
-                "description": "Lookback Days",
-                "help": "Number of days to look back at.",
-            },
             "min_volatility": {
                 "type": "number",
                 "default": 0,
@@ -112,28 +77,33 @@ class VolatilityFilter(IPairList):
                 "help": "Sort Pairlist ascending or descending by volatility.",
             },
             **IPairList.refresh_period_parameter(),
+            **IPairList.lookback_parameters(default_period=10),
         }
 
-    def filter_pairlist(self, pairlist: List[str], tickers: Tickers) -> List[str]:
+    def filter_pairlist(self, pairlist: list[str], tickers: Tickers) -> list[str]:
         """
         Validate trading range
         :param pairlist: pairlist to filter or sort
         :param tickers: Tickers (from exchange.get_tickers). May be cached.
         :return: new allowlist
         """
+        # Read the cache once - entries may expire while candles are downloaded.
+        cached = {p: v for p in pairlist if (v := self._pair_cache.get(p)) is not None}
         needed_pairs: ListPairsWithTimeframes = [
-            (p, "1d", self._def_candletype) for p in pairlist if p not in self._pair_cache
+            (p, self._lookback_timeframe, self._def_candletype) for p in pairlist if p not in cached
         ]
 
-        since_ms = dt_ts(dt_floor_day(dt_now()) - timedelta(days=self._days))
-        candles = self._exchange.refresh_ohlcv_with_cache(needed_pairs, since_ms=since_ms)
+        candles = self._exchange.refresh_ohlcv_with_cache(
+            needed_pairs, lookback_period=self._lookback_period
+        )
 
-        resulting_pairlist: List[str] = []
-        volatilitys: Dict[str, float] = {}
+        resulting_pairlist: list[str] = []
+        volatilitys: dict[str, float] = {}
         for p in pairlist:
-            daily_candles = candles.get((p, "1d", self._def_candletype), None)
-
-            volatility_avg = self._calculate_volatility(p, daily_candles)
+            volatility_avg = cached.get(p)
+            if volatility_avg is None:
+                pair_candles = candles.get((p, self._lookback_timeframe, self._def_candletype))
+                volatility_avg = self._calculate_volatility(p, pair_candles)
 
             if volatility_avg is not None:
                 if self._validate_pair_loc(p, volatility_avg):
@@ -152,16 +122,14 @@ class VolatilityFilter(IPairList):
             )
         return resulting_pairlist
 
-    def _calculate_volatility(self, pair: str, daily_candles: DataFrame) -> Optional[float]:
-        # Check symbol in cache
-        if (volatility_avg := self._pair_cache.get(pair, None)) is not None:
-            return volatility_avg
+    def _calculate_volatility(self, pair: str, pair_candles: DataFrame) -> float | None:
+        if pair_candles is not None and not pair_candles.empty:
+            returns = np.log(pair_candles["close"].shift(1) / pair_candles["close"])
+            returns = returns.fillna(0)
 
-        if daily_candles is not None and not daily_candles.empty:
-            returns = np.log(daily_candles["close"].shift(1) / daily_candles["close"])
-            returns.fillna(0, inplace=True)
-
-            volatility_series = returns.rolling(window=self._days).std() * np.sqrt(self._days)
+            volatility_series = returns.rolling(window=self._lookback_period).std() * np.sqrt(
+                self._lookback_period
+            )
             volatility_avg = volatility_series.mean()
             self._pair_cache[pair] = volatility_avg
 
@@ -182,7 +150,8 @@ class VolatilityFilter(IPairList):
         else:
             self.log_once(
                 f"Removed {pair} from whitelist, because volatility "
-                f"over {self._days} {plural(self._days, 'day')} "
+                f"over {self._lookback_period} x {self._lookback_timeframe} "
+                f"{plural(self._lookback_period, 'candle')} "
                 f"is: {volatility_avg:.3f} "
                 f"which is not in the configured range of "
                 f"{self._min_volatility}-{self._max_volatility}.",

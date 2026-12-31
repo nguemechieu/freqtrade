@@ -1,80 +1,192 @@
 import logging
 from copy import deepcopy
-from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, List, Tuple, Union
+from datetime import UTC, datetime, timedelta
+from typing import Any, Literal
 
 import numpy as np
-from pandas import DataFrame, Series, concat, to_datetime
+from pandas import DataFrame, Series, to_datetime
 
 from freqtrade.constants import BACKTEST_BREAKDOWNS, DATETIME_PRINT_FORMAT
 from freqtrade.data.metrics import (
     calculate_cagr,
     calculate_calmar,
+    calculate_calmar_from_balance,
     calculate_csum,
     calculate_expectancy,
     calculate_market_change,
     calculate_max_drawdown,
+    calculate_max_drawdown_from_balance,
+    calculate_p_value,
     calculate_sharpe,
+    calculate_sharpe_from_balance,
     calculate_sortino,
+    calculate_sortino_from_balance,
+    calculate_sqn,
 )
-from freqtrade.types import BacktestResultType
-from freqtrade.util import decimals_per_coin, fmt_coin
+from freqtrade.ft_types import (
+    BacktestContentType,
+    BacktestResultType,
+    get_BacktestResultType_default,
+)
+from freqtrade.util import decimals_per_coin, fmt_coin, format_duration, get_dry_run_wallet
 
 
 logger = logging.getLogger(__name__)
 
 
-def generate_trade_signal_candles(
-    preprocessed_df: Dict[str, DataFrame], bt_results: Dict[str, Any]
-) -> DataFrame:
-    signal_candles_only = {}
-    for pair in preprocessed_df.keys():
-        signal_candles_only_df = DataFrame()
+def convert_bt_wallet_collection(wallet_captures: list[tuple]) -> DataFrame:
+    """
+    Convert the wallet capture list to a DataFrame.
+    Assumes the wallet_captures list contains tuples with the following structure:
+    (date, currency, price, balance).
+    """
+    if len(wallet_captures) == 0:
+        return DataFrame()
+    return DataFrame(
+        wallet_captures,
+        columns=["date", "currency", "rate", "balance"],
+    )
 
-        pairdf = preprocessed_df[pair]
+
+def generate_wallet_stats(wallet_df: DataFrame, stake_currency: str) -> dict[str, Any]:
+    """Generate wallet statistics from the wallet DataFrame."""
+    if wallet_df is None or wallet_df.empty:
+        return {}
+    wallet_df.loc[:, "total_quote"] = wallet_df["rate"] * wallet_df["balance"]
+    # Group by date to get total wallet value at each timestamp
+    wallet = wallet_df.groupby("date")["total_quote"].sum().reset_index()
+    total_quote = wallet["total_quote"]
+    low_idx = total_quote.idxmin()
+    high_idx = total_quote.idxmax()
+    start_balance = wallet.iloc[0]["total_quote"]
+    end_balance = wallet.iloc[-1]["total_quote"]
+    high_balance = total_quote.loc[high_idx]
+    low_balance = total_quote.loc[low_idx]
+    low_date = wallet.loc[low_idx, "date"]
+    high_date = wallet.loc[high_idx, "date"]
+    sharpe = calculate_sharpe_from_balance(wallet)
+    sortino = calculate_sortino_from_balance(wallet)
+    calmar = calculate_calmar_from_balance(wallet)
+    try:
+        drawdown = calculate_max_drawdown_from_balance(wallet)
+        # max_relative_drawdown = Underwater
+        drawdown_duration = drawdown.low_date - drawdown.high_date
+
+    except ValueError:
+        drawdown = None
+        drawdown_duration = timedelta()
+    try:
+        underwater = calculate_max_drawdown_from_balance(wallet, relative=True)
+    except ValueError:
+        underwater = None
+    return {
+        "start_balance": start_balance,
+        "end_balance": end_balance,
+        "high_balance": high_balance,
+        "low_balance": low_balance,
+        "sharpe": sharpe,
+        "sortino": sortino,
+        "calmar": calmar,
+        "low_date": low_date.strftime(DATETIME_PRINT_FORMAT),
+        "low_ts": int(low_date.timestamp() * 1000),
+        "high_date": high_date.strftime(DATETIME_PRINT_FORMAT),
+        "high_ts": int(high_date.timestamp() * 1000),
+        # Drawdown metrics
+        "max_drawdown_account": drawdown.relative_account_drawdown if drawdown else 0.0,
+        "max_relative_drawdown": underwater.relative_account_drawdown if underwater else 0.0,
+        "max_drawdown_abs": drawdown.drawdown_abs if drawdown else 0.0,
+        "drawdown_start": (
+            drawdown.high_date.strftime(DATETIME_PRINT_FORMAT)
+            if drawdown and drawdown.high_date is not None
+            else None
+        ),
+        "drawdown_start_ts": (
+            int(drawdown.high_date.timestamp() * 1000)
+            if drawdown and drawdown.high_date is not None
+            else None
+        ),
+        "drawdown_end": (
+            drawdown.low_date.strftime(DATETIME_PRINT_FORMAT)
+            if drawdown and drawdown.low_date is not None
+            else None
+        ),
+        "drawdown_end_ts": (
+            int(drawdown.low_date.timestamp() * 1000)
+            if drawdown and drawdown.low_date is not None
+            else None
+        ),
+        "drawdown_duration": str(drawdown_duration),
+        "drawdown_duration_s": drawdown_duration.total_seconds(),
+        "max_drawdown_low": drawdown.low_value if drawdown else 0.0,
+        "max_drawdown_high": drawdown.high_value if drawdown else 0.0,
+    }
+
+
+def generate_trade_signal_candles(
+    preprocessed_df: dict[str, DataFrame], bt_results: BacktestContentType, date_col: str
+) -> dict[str, DataFrame]:
+    signal_candles_only = {}
+    for pair, pairdf in preprocessed_df.items():
         resdf = bt_results["results"]
         pairresults = resdf.loc[(resdf["pair"] == pair)]
 
         if pairdf.shape[0] > 0:
-            for t, v in pairresults.open_date.items():
-                allinds = pairdf.loc[(pairdf["date"] < v)]
-                signal_inds = allinds.iloc[[-1]]
-                signal_candles_only_df = concat(
-                    [signal_candles_only_df.infer_objects(), signal_inds.infer_objects()]
-                )
-
-            signal_candles_only[pair] = signal_candles_only_df
+            if pairresults.empty:
+                signal_candles_only[pair] = DataFrame()
+                continue
+            # Last candle with date strictly before the trade date, for each trade.
+            candle_idx = pairdf["date"].searchsorted(pairresults[date_col], side="left") - 1
+            # Drop trades with no candle strictly before the trade date (idx < 0),
+            candle_idx = candle_idx[candle_idx >= 0]
+            signal_candles_only[pair] = pairdf.iloc[candle_idx].infer_objects()
     return signal_candles_only
 
 
 def generate_rejected_signals(
-    preprocessed_df: Dict[str, DataFrame], rejected_dict: Dict[str, DataFrame]
-) -> Dict[str, DataFrame]:
+    preprocessed_df: dict[str, DataFrame], rejected_dict: dict[str, DataFrame]
+) -> dict[str, DataFrame]:
     rejected_candles_only = {}
     for pair, signals in rejected_dict.items():
-        rejected_signals_only_df = DataFrame()
         pairdf = preprocessed_df[pair]
+        if not len(signals):
+            rejected_candles_only[pair] = DataFrame()
+            continue
 
-        for t in signals:
-            data_df_row = pairdf.loc[(pairdf["date"] == t[0])].copy()
-            data_df_row["pair"] = pair
-            data_df_row["enter_tag"] = t[1]
-
-            rejected_signals_only_df = concat(
-                [rejected_signals_only_df.infer_objects(), data_df_row.infer_objects()]
-            )
-
-        rejected_candles_only[pair] = rejected_signals_only_df
+        signals_df = DataFrame(signals, columns=["date", "enter_tag"])
+        # Drop a pre-existing enter_tag (e.g. assigned in populate_indicators)
+        pairdf = pairdf.drop(columns=["enter_tag"], errors="ignore")
+        rejected = pairdf.merge(signals_df, on="date", how="inner").infer_objects()
+        rejected["pair"] = pair
+        # Keep the pre-existing column layout: candle columns, then pair, then enter_tag.
+        cols = [col for col in rejected.columns if col not in ("pair", "enter_tag")]
+        rejected_candles_only[pair] = rejected[[*cols, "pair", "enter_tag"]]
     return rejected_candles_only
 
 
-def _generate_result_line(result: DataFrame, starting_balance: int, first_column: str) -> Dict:
-    """
-    Generate one result dict, with "first_column" as key.
-    """
-    profit_sum = result["profit_ratio"].sum()
+def _generate_result_line(
+    result: DataFrame,
+    min_date: datetime,
+    max_date: datetime,
+    starting_balance: float,
+    first_column: str | list[str],
+) -> dict:
+    """Generate one result dict, with "first_column" as key."""
     # (end-capital - starting capital) / starting capital
     profit_total = result["profit_abs"].sum() / starting_balance
+    backtest_days = (max_date - min_date).days or 1
+    final_balance = starting_balance + result["profit_abs"].sum()
+    expectancy, expectancy_ratio = calculate_expectancy(result)
+    winning_profit = result.loc[result["profit_abs"] > 0, "profit_abs"].sum()
+    losing_profit = result.loc[result["profit_abs"] < 0, "profit_abs"].sum()
+    profit_factor = winning_profit / abs(losing_profit) if losing_profit else 0.0
+
+    try:
+        drawdown = calculate_max_drawdown(
+            result, value_col="profit_abs", starting_balance=starting_balance
+        )
+
+    except ValueError:
+        drawdown = None
 
     return {
         "key": first_column,
@@ -83,8 +195,6 @@ def _generate_result_line(result: DataFrame, starting_balance: int, first_column
         "profit_mean_pct": (
             round(result["profit_ratio"].mean() * 100.0, 2) if len(result) > 0 else 0.0
         ),
-        "profit_sum": profit_sum,
-        "profit_sum_pct": round(profit_sum * 100.0, 2),
         "profit_total_abs": result["profit_abs"].sum(),
         "profit_total": profit_total,
         "profit_total_pct": round(profit_total * 100.0, 2),
@@ -103,18 +213,38 @@ def _generate_result_line(result: DataFrame, starting_balance: int, first_column
         "draws": len(result[result["profit_abs"] == 0]),
         "losses": len(result[result["profit_abs"] < 0]),
         "winrate": len(result[result["profit_abs"] > 0]) / len(result) if len(result) else 0.0,
+        "cagr": calculate_cagr(backtest_days, starting_balance, final_balance),
+        "expectancy": expectancy,
+        "expectancy_ratio": expectancy_ratio,
+        "sortino": calculate_sortino(result, min_date, max_date, starting_balance),
+        "sharpe": calculate_sharpe(result, min_date, max_date, starting_balance),
+        "calmar": calculate_calmar(result, min_date, max_date, starting_balance),
+        "sqn": calculate_sqn(result, starting_balance),
+        "p_value": calculate_p_value(result, starting_balance),
+        "profit_factor": profit_factor,
+        "max_drawdown_account": drawdown.relative_account_drawdown if drawdown else 0.0,
+        "max_drawdown_abs": drawdown.drawdown_abs if drawdown else 0.0,
     }
 
 
+def calculate_trade_volume(trades_dict: list[dict[str, Any]]) -> float:
+    # Aggregate the total volume traded from orders.cost.
+    # Orders is a nested dictionary within the trades list.
+
+    return sum(sum(order["cost"] for order in trade.get("orders", [])) for trade in trades_dict)
+
+
 def generate_pair_metrics(
-    pairlist: List[str],
+    pairlist: list[str],
     stake_currency: str,
-    starting_balance: int,
+    starting_balance: float,
     results: DataFrame,
+    min_date: datetime,
+    max_date: datetime,
     skip_nan: bool = False,
-) -> List[Dict]:
+) -> list[dict]:
     """
-    Generates and returns a list  for the given backtest data and the results dataframe
+    Generates and returns a list for the given backtest data and the results dataframe
     :param pairlist: Pairlist used
     :param stake_currency: stake-currency - used to correctly name headers
     :param starting_balance: Starting balance
@@ -130,19 +260,29 @@ def generate_pair_metrics(
         if skip_nan and result["profit_abs"].isnull().all():
             continue
 
-        tabular_data.append(_generate_result_line(result, starting_balance, pair))
+        tabular_data.append(
+            _generate_result_line(result, min_date, max_date, starting_balance, pair)
+        )
 
     # Sort by total profit %:
     tabular_data = sorted(tabular_data, key=lambda k: k["profit_total_abs"], reverse=True)
 
     # Append Total
-    tabular_data.append(_generate_result_line(results, starting_balance, "TOTAL"))
+    tabular_data.append(
+        _generate_result_line(results, min_date, max_date, starting_balance, "TOTAL")
+    )
+
     return tabular_data
 
 
 def generate_tag_metrics(
-    tag_type: str, starting_balance: int, results: DataFrame, skip_nan: bool = False
-) -> List[Dict]:
+    tag_type: Literal["enter_tag", "exit_reason"] | list[Literal["enter_tag", "exit_reason"]],
+    starting_balance: float,
+    results: DataFrame,
+    min_date: datetime,
+    max_date: datetime,
+    skip_nan: bool = False,
+) -> list[dict]:
     """
     Generates and returns a list of metrics for the given tag trades and the results dataframe
     :param starting_balance: Starting balance
@@ -153,25 +293,30 @@ def generate_tag_metrics(
 
     tabular_data = []
 
-    if tag_type in results.columns:
-        for tag, count in results[tag_type].value_counts().items():
-            result = results[results[tag_type] == tag]
-            if skip_nan and result["profit_abs"].isnull().all():
+    if all(
+        tag in results.columns for tag in (tag_type if isinstance(tag_type, list) else [tag_type])
+    ):
+        for tags, group in results.groupby(tag_type):
+            if skip_nan and group["profit_abs"].isnull().all():
                 continue
 
-            tabular_data.append(_generate_result_line(result, starting_balance, tag))
+            tabular_data.append(
+                _generate_result_line(group, min_date, max_date, starting_balance, tags)
+            )
 
         # Sort by total profit %:
         tabular_data = sorted(tabular_data, key=lambda k: k["profit_total_abs"], reverse=True)
 
         # Append Total
-        tabular_data.append(_generate_result_line(results, starting_balance, "TOTAL"))
+        tabular_data.append(
+            _generate_result_line(results, min_date, max_date, starting_balance, "TOTAL")
+        )
         return tabular_data
     else:
         return []
 
 
-def generate_strategy_comparison(bt_stats: Dict) -> List[Dict]:
+def generate_strategy_comparison(bt_stats: dict) -> list[dict]:
     """
     Generate summary per strategy
     :param bt_stats: Dict of <Strategyname: DataFrame> containing results for all strategies
@@ -192,53 +337,87 @@ def generate_strategy_comparison(bt_stats: Dict) -> List[Dict]:
 
 def _get_resample_from_period(period: str) -> str:
     if period == "day":
-        return "1d"
+        return "1D"
     if period == "week":
         # Weekly defaulting to Monday.
         return "1W-MON"
     if period == "month":
         return "1ME"
+    if period == "year":
+        return "1YE"
+    if period == "weekday":
+        # Required to pass the test
+        return "weekday"
     raise ValueError(f"Period {period} is not supported.")
 
 
+def _calculate_stats_for_period(data: DataFrame) -> dict[str, Any]:
+    profit_abs = data["profit_abs"].sum().round(10)
+    wins = sum(data["profit_abs"] > 0)
+    draws = sum(data["profit_abs"] == 0)
+    losses = sum(data["profit_abs"] < 0)
+    trades = wins + draws + losses
+    winning_profit = data.loc[data["profit_abs"] > 0, "profit_abs"].sum()
+    losing_profit = data.loc[data["profit_abs"] < 0, "profit_abs"].sum()
+    profit_factor = winning_profit / abs(losing_profit) if losing_profit else 0.0
+
+    return {
+        "profit_abs": profit_abs,
+        "wins": wins,
+        "draws": draws,
+        "losses": losses,
+        "trades": trades,
+        "profit_factor": round(profit_factor, 8),
+    }
+
+
 def generate_periodic_breakdown_stats(
-    trade_list: Union[List, DataFrame], period: str
-) -> List[Dict[str, Any]]:
+    trade_list: list | DataFrame, period: str
+) -> list[dict[str, Any]]:
     results = trade_list if not isinstance(trade_list, list) else DataFrame.from_records(trade_list)
     if len(results) == 0:
         return []
+
     results["close_date"] = to_datetime(results["close_date"], utc=True)
-    resample_period = _get_resample_from_period(period)
-    resampled = results.resample(resample_period, on="close_date")
-    stats = []
-    for name, day in resampled:
-        profit_abs = day["profit_abs"].sum().round(10)
-        wins = sum(day["profit_abs"] > 0)
-        draws = sum(day["profit_abs"] == 0)
-        loses = sum(day["profit_abs"] < 0)
-        trades = wins + draws + loses
-        stats.append(
-            {
-                "date": name.strftime("%d/%m/%Y"),
-                "date_ts": int(name.to_pydatetime().timestamp() * 1000),
-                "profit_abs": profit_abs,
-                "wins": wins,
-                "draws": draws,
-                "loses": loses,
-                "winrate": wins / trades if trades else 0.0,
-            }
-        )
+
+    if period == "weekday":
+        day_names = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
+        results["weekday"] = results["close_date"].dt.day_of_week
+
+        stats = []
+        for day_num in range(7):
+            day_data = results[results["weekday"] == day_num]
+            if len(day_data) > 0:
+                period_stats = _calculate_stats_for_period(day_data)
+                stats.append({"date": day_names[day_num], "date_ts": day_num, **period_stats})
+    else:
+        resample_period = _get_resample_from_period(period)
+        # Weeks start on Monday - pandas defaults to weeks ending on Monday.
+        week_args = {"closed": "left", "label": "left"} if period == "week" else {}
+        resampled = results.resample(resample_period, on="close_date", **week_args)
+
+        stats = []
+        for name, period_data in resampled:
+            period_stats = _calculate_stats_for_period(period_data)
+            stats.append(
+                {
+                    "date": name.strftime("%d/%m/%Y"),
+                    "date_ts": int(name.to_pydatetime().timestamp() * 1000),
+                    **period_stats,
+                }
+            )
+
     return stats
 
 
-def generate_all_periodic_breakdown_stats(trade_list: List) -> Dict[str, List]:
+def generate_all_periodic_breakdown_stats(trade_list: list) -> dict[str, list]:
     result = {}
     for period in BACKTEST_BREAKDOWNS:
         result[period] = generate_periodic_breakdown_stats(trade_list, period)
     return result
 
 
-def calc_streak(dataframe: DataFrame) -> Tuple[int, int]:
+def calc_streak(dataframe: DataFrame) -> tuple[int, int]:
     """
     Calculate consecutive win and loss streaks
     :param dataframe: Dataframe containing the trades dataframe, with profit_ratio column
@@ -249,13 +428,12 @@ def calc_streak(dataframe: DataFrame) -> Tuple[int, int]:
     df["streaks"] = df["result"].ne(df["result"].shift()).cumsum().rename("streaks")
     df["counter"] = df["streaks"].groupby(df["streaks"]).cumcount() + 1
     res = df.groupby(df["result"]).max()
-    #
     cons_wins = int(res.loc["win", "counter"]) if "win" in res.index else 0
     cons_losses = int(res.loc["loss", "counter"]) if "loss" in res.index else 0
     return cons_wins, cons_losses
 
 
-def generate_trading_stats(results: DataFrame) -> Dict[str, Any]:
+def generate_trading_stats(results: DataFrame) -> dict[str, Any]:
     """Generate overall trade statistics"""
     if len(results) == 0:
         return {
@@ -263,30 +441,52 @@ def generate_trading_stats(results: DataFrame) -> Dict[str, Any]:
             "losses": 0,
             "draws": 0,
             "winrate": 0,
-            "holding_avg": timedelta(),
-            "winner_holding_avg": timedelta(),
-            "loser_holding_avg": timedelta(),
+            "holding_avg": str(timedelta()),
+            "winner_holding_avg": str(timedelta()),
+            "loser_holding_avg": str(timedelta()),
             "max_consecutive_wins": 0,
             "max_consecutive_losses": 0,
         }
 
     winning_trades = results.loc[results["profit_ratio"] > 0]
+    winning_duration = winning_trades["trade_duration"]
     draw_trades = results.loc[results["profit_ratio"] == 0]
     losing_trades = results.loc[results["profit_ratio"] < 0]
+    losing_duration = losing_trades["trade_duration"]
 
     holding_avg = (
         timedelta(minutes=round(results["trade_duration"].mean()))
         if not results.empty
         else timedelta()
     )
+    winner_holding_min = (
+        timedelta(minutes=round(winning_duration.min()))
+        if not winning_duration.empty
+        else timedelta()
+    )
+    winner_holding_max = (
+        timedelta(minutes=round(winning_duration.max()))
+        if not winning_duration.empty
+        else timedelta()
+    )
     winner_holding_avg = (
-        timedelta(minutes=round(winning_trades["trade_duration"].mean()))
-        if not winning_trades.empty
+        timedelta(minutes=round(winning_duration.mean()))
+        if not winning_duration.empty
+        else timedelta()
+    )
+    loser_holding_min = (
+        timedelta(minutes=round(losing_duration.min()))
+        if not losing_duration.empty
+        else timedelta()
+    )
+    loser_holding_max = (
+        timedelta(minutes=round(losing_duration.max()))
+        if not losing_duration.empty
         else timedelta()
     )
     loser_holding_avg = (
-        timedelta(minutes=round(losing_trades["trade_duration"].mean()))
-        if not losing_trades.empty
+        timedelta(minutes=round(losing_duration.mean()))
+        if not losing_duration.empty
         else timedelta()
     )
     winstreak, loss_streak = calc_streak(results)
@@ -296,18 +496,26 @@ def generate_trading_stats(results: DataFrame) -> Dict[str, Any]:
         "losses": len(losing_trades),
         "draws": len(draw_trades),
         "winrate": len(winning_trades) / len(results) if len(results) else 0.0,
-        "holding_avg": holding_avg,
+        "holding_avg": str(holding_avg),
         "holding_avg_s": holding_avg.total_seconds(),
-        "winner_holding_avg": winner_holding_avg,
+        "winner_holding_min": format_duration(winner_holding_min),
+        "winner_holding_min_s": winner_holding_min.total_seconds(),
+        "winner_holding_max": format_duration(winner_holding_max),
+        "winner_holding_max_s": winner_holding_max.total_seconds(),
+        "winner_holding_avg": format_duration(winner_holding_avg),
         "winner_holding_avg_s": winner_holding_avg.total_seconds(),
-        "loser_holding_avg": loser_holding_avg,
+        "loser_holding_min": format_duration(loser_holding_min),
+        "loser_holding_min_s": loser_holding_min.total_seconds(),
+        "loser_holding_max": format_duration(loser_holding_max),
+        "loser_holding_max_s": loser_holding_max.total_seconds(),
+        "loser_holding_avg": format_duration(loser_holding_avg),
         "loser_holding_avg_s": loser_holding_avg.total_seconds(),
         "max_consecutive_wins": winstreak,
         "max_consecutive_losses": loss_streak,
     }
 
 
-def generate_daily_stats(results: DataFrame) -> Dict[str, Any]:
+def generate_daily_stats(results: DataFrame) -> dict[str, Any]:
     """Generate daily statistics"""
     if len(results) == 0:
         return {
@@ -320,8 +528,8 @@ def generate_daily_stats(results: DataFrame) -> Dict[str, Any]:
             "losing_days": 0,
             "daily_profit_list": [],
         }
-    daily_profit_rel = results.resample("1d", on="close_date")["profit_ratio"].sum()
-    daily_profit = results.resample("1d", on="close_date")["profit_abs"].sum().round(10)
+    daily_profit_rel = results.resample("1D", on="close_date")["profit_ratio"].sum()
+    daily_profit = results.resample("1D", on="close_date")["profit_abs"].sum().round(10)
     worst_rel = min(daily_profit_rel)
     best_rel = max(daily_profit_rel)
     worst = min(daily_profit)
@@ -344,14 +552,14 @@ def generate_daily_stats(results: DataFrame) -> Dict[str, Any]:
 
 
 def generate_strategy_stats(
-    pairlist: List[str],
+    pairlist: list[str],
     strategy: str,
-    content: Dict[str, Any],
+    content: BacktestContentType,
     min_date: datetime,
     max_date: datetime,
     market_change: float,
     is_hyperopt: bool = False,
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     """
     :param pairlist: List of pairs to backtest
     :param strategy: Strategy name
@@ -362,12 +570,12 @@ def generate_strategy_stats(
     :param market_change: float indicating the market change
     :return: Dictionary containing results per strategy and a strategy summary.
     """
-    results: Dict[str, DataFrame] = content["results"]
+    results: DataFrame = content["results"]
     if not isinstance(results, DataFrame):
         return {}
     config = content["config"]
     max_open_trades = min(config["max_open_trades"], len(pairlist))
-    start_balance = config["dry_run_wallet"]
+    start_balance = get_dry_run_wallet(config)
     stake_currency = config["stake_currency"]
 
     pair_results = generate_pair_metrics(
@@ -375,20 +583,42 @@ def generate_strategy_stats(
         stake_currency=stake_currency,
         starting_balance=start_balance,
         results=results,
+        min_date=min_date,
+        max_date=max_date,
         skip_nan=False,
     )
 
-    enter_tag_results = generate_tag_metrics(
-        "enter_tag", starting_balance=start_balance, results=results, skip_nan=False
+    enter_tag_stats = generate_tag_metrics(
+        "enter_tag",
+        starting_balance=start_balance,
+        results=results,
+        min_date=min_date,
+        max_date=max_date,
+        skip_nan=False,
     )
     exit_reason_stats = generate_tag_metrics(
-        "exit_reason", starting_balance=start_balance, results=results, skip_nan=False
+        "exit_reason",
+        starting_balance=start_balance,
+        results=results,
+        min_date=min_date,
+        max_date=max_date,
+        skip_nan=False,
+    )
+    mix_tag_stats = generate_tag_metrics(
+        ["enter_tag", "exit_reason"],
+        starting_balance=start_balance,
+        results=results,
+        min_date=min_date,
+        max_date=max_date,
+        skip_nan=False,
     )
     left_open_results = generate_pair_metrics(
         pairlist,
         stake_currency=stake_currency,
         starting_balance=start_balance,
         results=results.loc[results["exit_reason"] == "force_exit"],
+        min_date=min_date,
+        max_date=max_date,
         skip_nan=True,
     )
 
@@ -401,14 +631,16 @@ def generate_strategy_stats(
 
     best_pair = (
         max(
-            [pair for pair in pair_results if pair["key"] != "TOTAL"], key=lambda x: x["profit_sum"]
+            [pair for pair in pair_results if pair["key"] != "TOTAL"],
+            key=lambda x: x["profit_total_abs"],
         )
         if len(pair_results) > 1
         else None
     )
     worst_pair = (
         min(
-            [pair for pair in pair_results if pair["key"] != "TOTAL"], key=lambda x: x["profit_sum"]
+            [pair for pair in pair_results if pair["key"] != "TOTAL"],
+            key=lambda x: x["profit_total_abs"],
         )
         if len(pair_results) > 1
         else None
@@ -419,19 +651,21 @@ def generate_strategy_stats(
 
     expectancy, expectancy_ratio = calculate_expectancy(results)
     backtest_days = (max_date - min_date).days or 1
+    trades_dict = results.to_dict(orient="records")
     strat_stats = {
-        "trades": results.to_dict(orient="records"),
+        "trades": trades_dict,
         "locks": [lock.to_json() for lock in content["locks"]],
         "best_pair": best_pair,
         "worst_pair": worst_pair,
         "results_per_pair": pair_results,
-        "results_per_enter_tag": enter_tag_results,
+        "results_per_enter_tag": enter_tag_stats,
         "exit_reason_summary": exit_reason_stats,
+        "mix_tag_stats": mix_tag_stats,
         "left_open_trades": left_open_results,
         "total_trades": len(results),
         "trade_count_long": len(results.loc[~results["is_short"]]),
         "trade_count_short": len(results.loc[results["is_short"]]),
-        "total_volume": float(results["stake_amount"].sum()),
+        "total_volume": calculate_trade_volume(trades_dict),
         "avg_stake_amount": results["stake_amount"].mean() if len(results) > 0 else 0,
         "profit_mean": results["profit_ratio"].mean() if len(results) > 0 else 0,
         "profit_median": results["profit_ratio"].median() if len(results) > 0 else 0,
@@ -447,6 +681,9 @@ def generate_strategy_stats(
         "sortino": calculate_sortino(results, min_date, max_date, start_balance),
         "sharpe": calculate_sharpe(results, min_date, max_date, start_balance),
         "calmar": calculate_calmar(results, min_date, max_date, start_balance),
+        "sqn": calculate_sqn(results, start_balance),
+        "p_value": calculate_p_value(results, start_balance),
+        "wallet_stats": generate_wallet_stats(content.get("wallet_summary"), stake_currency),
         "profit_factor": profit_factor,
         "backtest_start": min_date.strftime(DATETIME_PRINT_FORMAT),
         "backtest_start_ts": int(min_date.timestamp() * 1000),
@@ -479,6 +716,8 @@ def generate_strategy_stats(
         "timerange": config.get("timerange", ""),
         "enable_protections": config.get("enable_protections", False),
         "strategy_name": strategy,
+        "freqaimodel": config.get("freqaimodel", None),
+        "freqai_identifier": config.get("freqai", {}).get("identifier", None),
         # Parameters relevant for backtesting
         "stoploss": config["stoploss"],
         "trailing_stop": config.get("trailing_stop", False),
@@ -491,6 +730,8 @@ def generate_strategy_stats(
         "exit_profit_only": config["exit_profit_only"],
         "exit_profit_offset": config["exit_profit_offset"],
         "ignore_roi_if_entry_signal": config["ignore_roi_if_entry_signal"],
+        "trading_mode": config["trading_mode"],
+        "margin_mode": config["margin_mode"],
         **periodic_breakdown,
         **daily_stats,
         **trade_stats,
@@ -504,6 +745,7 @@ def generate_strategy_stats(
         underwater = calculate_max_drawdown(
             results, value_col="profit_abs", starting_balance=start_balance, relative=True
         )
+        drawdown_duration = drawdown.low_date - drawdown.high_date
 
         strat_stats.update(
             {
@@ -514,6 +756,8 @@ def generate_strategy_stats(
                 "drawdown_start_ts": drawdown.high_date.timestamp() * 1000,
                 "drawdown_end": drawdown.low_date.strftime(DATETIME_PRINT_FORMAT),
                 "drawdown_end_ts": drawdown.low_date.timestamp() * 1000,
+                "drawdown_duration": str(drawdown_duration),
+                "drawdown_duration_s": drawdown_duration.total_seconds(),
                 "max_drawdown_low": drawdown.low_value,
                 "max_drawdown_high": drawdown.high_value,
             }
@@ -530,9 +774,9 @@ def generate_strategy_stats(
                 "max_drawdown_abs": 0.0,
                 "max_drawdown_low": 0.0,
                 "max_drawdown_high": 0.0,
-                "drawdown_start": datetime(1970, 1, 1, tzinfo=timezone.utc),
+                "drawdown_start": datetime(1970, 1, 1, tzinfo=UTC),
                 "drawdown_start_ts": 0,
-                "drawdown_end": datetime(1970, 1, 1, tzinfo=timezone.utc),
+                "drawdown_end": datetime(1970, 1, 1, tzinfo=UTC),
                 "drawdown_end_ts": 0,
                 "csum_min": 0,
                 "csum_max": 0,
@@ -543,10 +787,11 @@ def generate_strategy_stats(
 
 
 def generate_backtest_stats(
-    btdata: Dict[str, DataFrame],
-    all_results: Dict[str, Dict[str, Union[DataFrame, Dict]]],
+    btdata: dict[str, DataFrame],
+    all_results: dict[str, BacktestContentType],
     min_date: datetime,
     max_date: datetime,
+    notes: str | None = None,
 ) -> BacktestResultType:
     """
     :param btdata: Backtest data
@@ -556,12 +801,8 @@ def generate_backtest_stats(
     :param max_date: Backtest end date
     :return: Dictionary containing results per strategy and a strategy summary.
     """
-    result: BacktestResultType = {
-        "metadata": {},
-        "strategy": {},
-        "strategy_comparison": [],
-    }
-    market_change = calculate_market_change(btdata, "close")
+    result: BacktestResultType = get_BacktestResultType_default()
+    market_change = calculate_market_change(btdata, "close", min_date=min_date)
     metadata = {}
     pairlist = list(btdata.keys())
     for strategy, content in all_results.items():
@@ -576,6 +817,8 @@ def generate_backtest_stats(
             "backtest_start_ts": int(min_date.timestamp()),
             "backtest_end_ts": int(max_date.timestamp()),
         }
+        if notes:
+            metadata[strategy]["notes"] = notes
         result["strategy"][strategy] = strat_stats
 
     strategy_results = generate_strategy_comparison(bt_stats=result["strategy"])

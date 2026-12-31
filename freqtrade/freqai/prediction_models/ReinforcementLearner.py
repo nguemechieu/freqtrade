@@ -1,6 +1,6 @@
 import logging
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Type
+from typing import Any
 
 import torch as th
 from stable_baselines3.common.callbacks import ProgressBarCallback
@@ -44,7 +44,7 @@ class ReinforcementLearner(BaseReinforcementLearningModel):
     take fine-tuned control over the data handling pipeline.
     """
 
-    def fit(self, data_dictionary: Dict[str, Any], dk: FreqaiDataKitchen, **kwargs):
+    def fit(self, data_dictionary: dict[str, Any], dk: FreqaiDataKitchen, **kwargs):
         """
         User customizable fit method
         :param data_dictionary: dict = common data dictionary containing all train/test
@@ -56,7 +56,7 @@ class ReinforcementLearner(BaseReinforcementLearningModel):
         train_df = data_dictionary["train_features"]
         total_timesteps = self.freqai_info["rl_config"]["train_cycles"] * len(train_df)
 
-        policy_kwargs = dict(activation_fn=th.nn.ReLU, net_arch=self.net_arch)
+        policy_kwargs = {"activation_fn": th.nn.ReLU, "net_arch": self.net_arch}
 
         if self.activate_tensorboard:
             tb_path = Path(dk.full_path / "tensorboard" / dk.pair.split("/")[0])
@@ -77,8 +77,8 @@ class ReinforcementLearner(BaseReinforcementLearningModel):
             )
             model = self.dd.model_dictionary[dk.pair]
             model.set_env(self.train_env)
-        callbacks: List[Any] = [self.eval_callback, self.tensorboard_callback]
-        progressbar_callback: Optional[ProgressBarCallback] = None
+        callbacks: list[Any] = [self.eval_callback, self.tensorboard_callback]
+        progressbar_callback: ProgressBarCallback | None = None
         if self.rl_config.get("progress_bar", False):
             progressbar_callback = ProgressBarCallback()
             callbacks.insert(0, progressbar_callback)
@@ -101,7 +101,7 @@ class ReinforcementLearner(BaseReinforcementLearningModel):
 
         return model
 
-    MyRLEnv: Type[BaseEnvironment]
+    MyRLEnv: type[BaseEnvironment]  # type: ignore[assignment, unused-ignore]
 
     class MyRLEnv(Base5ActionRLEnv):  # type: ignore[no-redef]
         """

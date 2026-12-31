@@ -1,15 +1,13 @@
 # pragma pylint: disable=attribute-defined-outside-init
 
-"""
-This module load custom hyperopt
-"""
+"""This module load custom hyperopt"""
 
 import logging
 from pathlib import Path
 
 from freqtrade.constants import HYPEROPT_LOSS_BUILTIN, USERPATH_HYPEROPTS, Config
 from freqtrade.exceptions import OperationalException
-from freqtrade.optimize.hyperopt_loss_interface import IHyperOptLoss
+from freqtrade.optimize.hyperopt_loss.hyperopt_loss_interface import IHyperOptLoss
 from freqtrade.resolvers import IResolver
 
 
@@ -17,9 +15,7 @@ logger = logging.getLogger(__name__)
 
 
 class HyperOptLossResolver(IResolver):
-    """
-    This class contains all the logic to load custom hyperopt loss class
-    """
+    """This class contains all the logic to load custom hyperopt loss class"""
 
     object_type = IHyperOptLoss
     object_type_str = "HyperoptLoss"
